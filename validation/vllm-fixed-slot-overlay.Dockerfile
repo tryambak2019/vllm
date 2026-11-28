@@ -25,6 +25,9 @@ RUN set -eu; \
 
 COPY vllm/distributed/elastic_ep/elastic_execute.py /tmp/vllm-overlay/vllm/distributed/elastic_ep/elastic_execute.py
 COPY vllm/distributed/elastic_ep/external_elastic_ep.py /tmp/vllm-overlay/vllm/distributed/elastic_ep/external_elastic_ep.py
+COPY vllm/distributed/device_communicators/all2all.py /tmp/vllm-overlay/vllm/distributed/device_communicators/all2all.py
+COPY vllm/distributed/device_communicators/base_device_communicator.py /tmp/vllm-overlay/vllm/distributed/device_communicators/base_device_communicator.py
+COPY vllm/distributed/device_communicators/mooncake_ep.py /tmp/vllm-overlay/vllm/distributed/device_communicators/mooncake_ep.py
 COPY vllm/engine/protocol.py /tmp/vllm-overlay/vllm/engine/protocol.py
 COPY vllm/entrypoints/serve/elastic_ep/api_router.py /tmp/vllm-overlay/vllm/entrypoints/serve/elastic_ep/api_router.py
 COPY vllm/v1/engine/__init__.py /tmp/vllm-overlay/vllm/v1/engine/__init__.py

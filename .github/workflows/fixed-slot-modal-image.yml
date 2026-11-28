@@ -103,6 +103,7 @@ jobs:
           import torch
           import vllm
           from vllm.config.compilation import CUDAGraphMode
+          from vllm.distributed.device_communicators.all2all import _NixlEPBufferState
           from vllm.v1.worker.gpu import dp_utils
           from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -133,6 +134,32 @@ jobs:
               )
           assert sync is not None
           assert sync.num_tokens_across_dp.tolist() == [4, 4]
+
+          class RecordingBuffer:
+              def __init__(self):
+                  self.calls = []
+              def set_tcp_store_group(self, store):
+                  self.calls.append(("set_store", store))
+              def disconnect_ranks(self, ranks):
+                  self.calls.append(("disconnect", ranks))
+              def connect_ranks(self, ranks, *, activate):
+                  self.calls.append(("connect", ranks, activate))
+              def update_mask_buffer(self, rank, *, mask):
+                  self.calls.append(("mask", rank, mask))
+
+          buffer = RecordingBuffer()
+          state = _NixlEPBufferState(buffer, 2, 2, 2, set())
+          store = object()
+          with patch.object(torch.accelerator, "synchronize"):
+              state.stage_replacement_ranks([1], local_rank=0, store=store)
+              state.commit_replacement_ranks()
+          assert buffer.calls == [
+              ("set_store", store),
+              ("disconnect", [1]),
+              ("connect", [1], False),
+              ("mask", 1, False),
+          ]
+          assert state.staged_replacement_ranks == set()
 
           print(json.dumps({
               "base_commit": os.environ["VLLM_OVERLAY_BASE_COMMIT"],
