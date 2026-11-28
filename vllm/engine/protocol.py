@@ -285,6 +285,15 @@ class EngineClient(ABC):
         """Scale the engine."""
         raise NotImplementedError
 
+    async def replace_elastic_ep(
+        self,
+        replacement_data_parallel_ranks: list[int],
+        operation_id: str,
+        drain_timeout: int = 300,
+    ) -> None:
+        """Replace failed external Elastic EP ranks in their original slots."""
+        raise NotImplementedError
+
     async def get_external_elastic_ep_status(
         self,
     ) -> dict[str, str | int | None] | None:

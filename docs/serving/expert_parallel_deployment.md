@@ -521,3 +521,44 @@ removed rank hosted the DP store, also provide a reachable surviving
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
+
+### Replacing a failed rank in its original slot
+
+External-load-balanced deployments can restore a failed suffix rank after a
+successful fault-tolerance scale-down. Fixed-slot replacement keeps every
+logical DP rank stable; the first supported topology is replacing rank 1 in a
+two-rank deployment. The replacement protocol requires both
+`--enable-fault-tolerance` and `--enable-elastic-ep`.
+
+First send `scale_down` to every survivor as described above. After the
+survivors report `healthy`, concurrently send the following request to every
+surviving API server:
+
+```http
+POST /replace_elastic_ep
+Content-Type: application/json
+
+{
+  "replacement_data_parallel_ranks": [1],
+  "operation_id": "replace-rank-1-001",
+  "drain_timeout": 120
+}
+```
+
+Then start a fresh external-LB vLLM process with the original deployment
+arguments, the same `--data-parallel-size` and `--data-parallel-rank 1`, and
+`VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`. The request remains pending while rank 0
+opens the temporary handshake endpoint. Do not route traffic to the replacement
+until the request returns HTTP 200 and `/is_scaling_elastic_ep` reports
+`completed` for the same operation ID.
+
+The operation ID is also the membership epoch. Repeating a completed request
+with the same ID is idempotent. A different or stale ID cannot join an active
+operation. Failed ranks must currently form a contiguous suffix; arbitrary
+interior-rank replacement is rejected instead of renumbering survivors.
+
+Configure enough redundant expert slots before the original launch for
+scale-down to re-host every logical expert on the survivors. Fixed-slot commit
+rebuilds the DP/EP groups, redistributes the recovered placement, transfers
+weights to the fresh process, clears the recovered rank's fault mask, and only
+then re-enables request admission.

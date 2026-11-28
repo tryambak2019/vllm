@@ -16,6 +16,9 @@ from vllm.config.profiler import (
     validate_profile_iteration_bounds,
     validate_profile_prefix,
 )
+from vllm.distributed.elastic_ep.external_elastic_ep import (
+    ExternalElasticEPScalePhase,
+)
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
@@ -1421,6 +1424,40 @@ class AsyncLLM(EngineClient):
         """Scale the elastic EP data parallel size."""
         async with self._elastic_ep_lock:
             await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
+
+    async def replace_elastic_ep(
+        self,
+        replacement_data_parallel_ranks: list[int],
+        operation_id: str,
+        drain_timeout: int = 300,
+    ) -> None:
+        """Reconnect failed suffix ranks without changing their logical IDs."""
+        async with self._elastic_ep_lock:
+            status = await self.engine_core.get_external_elastic_ep_status()
+            if status is not None and status.get("epoch") == operation_id:
+                phase = status.get("phase")
+                if phase == ExternalElasticEPScalePhase.COMPLETED.value:
+                    return
+                if phase == ExternalElasticEPScalePhase.FAILED.value:
+                    raise RuntimeError(
+                        status.get("error")
+                        or f"Fixed-slot replacement {operation_id} failed"
+                    )
+
+            await self.engine_core.prepare_fixed_slot_replacement(
+                replacement_data_parallel_ranks, operation_id
+            )
+            set_scaling_elastic_ep(True)
+            if envs.VLLM_ELASTIC_EP_DRAIN_REQUESTS:
+                await self._drain_requests_for_elastic_ep(drain_timeout)
+
+            committed = False
+            try:
+                await self.engine_core.commit_elastic_ep()
+                committed = True
+            finally:
+                if committed:
+                    set_scaling_elastic_ep(False)
 
     async def _scale_elastic_ep(
         self, new_data_parallel_size: int, drain_timeout: int

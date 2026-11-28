@@ -2949,7 +2949,11 @@ class DPEngineCoreProc(EngineCoreProc):
         from vllm.distributed.elastic_ep.elastic_state import ElasticEPScalingState
 
         new_parallel_config = deepcopy(self.vllm_config.parallel_config)
-        old_dp_size = new_parallel_config.data_parallel_size
+        old_dp_size = (
+            reconfig_request.old_data_parallel_size
+            if reconfig_request.old_data_parallel_size is not None
+            else new_parallel_config.data_parallel_size
+        )
         new_parallel_config.data_parallel_size = reconfig_request.new_data_parallel_size
         if (
             reconfig_request.new_data_parallel_rank
@@ -3002,6 +3006,28 @@ class DPEngineCoreProc(EngineCoreProc):
         state.commit_requested = True
         self.process_input_queue_block = False
         logger.info("[Elastic EP] Committing prepared reconfiguration")
+
+    def complete_fixed_slot_replacement(
+        self, recovered_dp_ranks: list[int], operation_id: str
+    ) -> None:
+        if not self.enable_fault_tolerance:
+            raise RuntimeError(
+                "Fixed-slot replacement requires fault tolerance to be enabled"
+            )
+        self.ft_sentinel.complete_fixed_slot_replacement(
+            recovered_dp_ranks, operation_id
+        )
+
+    def validate_fixed_slot_replacement(
+        self, recovered_dp_ranks: list[int], operation_id: str | None
+    ) -> None:
+        if not self.enable_fault_tolerance:
+            raise RuntimeError(
+                "Fixed-slot replacement requires fault tolerance to be enabled"
+            )
+        self.ft_sentinel.validate_fixed_slot_replacement(
+            recovered_dp_ranks, operation_id
+        )
 
     def _eep_send_engine_core_notification(
         self, notification_type: EEPNotificationType

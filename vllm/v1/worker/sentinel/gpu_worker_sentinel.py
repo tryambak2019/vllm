@@ -218,6 +218,19 @@ class WorkerSentinel:
             mask = get_ep_all2all_manager().query_active_mask()
             return {"mask": mask.tolist()}
 
+    def complete_fixed_slot_replacement(
+        self, recovered_dp_ranks: list[int], operation_id: str
+    ) -> None:
+        """Re-enable normal EPLB/DP behavior after replacement commit."""
+        get_dp_group().dead_dp_ranks.difference_update(recovered_dp_ranks)
+        self.worker.model_runner.eep_eplb_suppressed = False
+        reset_eplb_async_state(self.worker.model_runner)
+        logger.info(
+            "[FT] Worker committed fixed-slot replacement %s for ranks %s",
+            operation_id,
+            recovered_dp_ranks,
+        )
+
     def _reinit_eplb_groups(self, store: TCPStore, round_key: str) -> None:
         """Reinit the EP/EPLB Gloo groups and refresh the EPLB
         communicator's cpu_group reference."""
