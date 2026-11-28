@@ -453,6 +453,7 @@ class ExternalElasticEPScaleCoordinator:
         cur_data_parallel_size: int,
         new_data_parallel_size: int,
         operation_id: str | None = None,
+        replacement_dp_ranks: tuple[int, ...] = (),
     ) -> tuple[str, ReconfigureDistributedRequest]:
         from vllm.utils.network_utils import get_open_ports_list
 
@@ -483,6 +484,7 @@ class ExternalElasticEPScaleCoordinator:
             new_data_parallel_master_port_list=master_ports,
             coord_store_port=coord_store_port,
             old_data_parallel_size=cur_data_parallel_size,
+            replacement_data_parallel_ranks=list(replacement_dp_ranks) or None,
         )
 
         bootstrap_key = self.key(epoch, "bootstrap")
@@ -774,6 +776,7 @@ class ExternalElasticEPScaleCoordinator:
                     active_data_parallel_size,
                     new_data_parallel_size,
                     operation_id,
+                    replacement_ranks,
                 )
                 control_store.set(
                     self.key(epoch, "num_redundant_experts"),

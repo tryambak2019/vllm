@@ -436,6 +436,26 @@ class _NixlEPBufferState:
     max_num_ep_ranks: int
     connected_ep_size: int
     active_ep_size: int
+    staged_replacement_ranks: set[int]
+
+    def stage_replacement_ranks(
+        self, replacement_ep_ranks: list[int], local_rank: int, store: Any
+    ) -> None:
+        ranks = sorted(set(replacement_ep_ranks))
+        if not ranks or local_rank in ranks:
+            return
+
+        self.buffer.set_tcp_store_group(store)
+        self.buffer.disconnect_ranks(ranks)
+        self.buffer.connect_ranks(ranks, activate=False)
+        self.staged_replacement_ranks.update(ranks)
+
+    def commit_replacement_ranks(self) -> None:
+        for rank in sorted(self.staged_replacement_ranks):
+            self.buffer.update_mask_buffer(rank, mask=False)
+        if self.staged_replacement_ranks:
+            torch.accelerator.synchronize()
+            self.staged_replacement_ranks.clear()
 
 
 class NixlEPAll2AllManager(All2AllManagerBase):
@@ -505,6 +525,14 @@ class NixlEPAll2AllManager(All2AllManagerBase):
             max_num_ep_ranks=max_num_ep_ranks,
             connected_ep_size=self.world_size,
             active_ep_size=self.world_size,
+            staged_replacement_ranks=set(),
+        )
+
+    def _stage_replacement_ranks(self, replacement_ep_ranks: list[int]) -> None:
+        assert NixlEPAll2AllManager._buffer is not None
+        state = NixlEPAll2AllManager._buffer
+        state.stage_replacement_ranks(
+            replacement_ep_ranks, self.rank, self.tcp_store_group.store
         )
 
     def _connect_to_ep_size(self, ep_size: int, *, make_active: bool) -> None:
@@ -555,8 +583,10 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         if target_ep_size > state.connected_ep_size:
             self._connect_to_ep_size(target_ep_size, make_active=False)
 
-    def stage_ep_size(self) -> None:
+    def stage_ep_size(self, replacement_ep_ranks: list[int] | None = None) -> None:
         with NixlEPAll2AllManager._lock:
+            if replacement_ep_ranks:
+                self._stage_replacement_ranks(replacement_ep_ranks)
             self._stage_ep_size()
 
     def commit_ep_size(self) -> None:
@@ -572,6 +602,7 @@ class NixlEPAll2AllManager(All2AllManagerBase):
                 self._connect_to_ep_size(target_ep_size, make_active=True)
 
             self._unmask_connected_ranks(target_ep_size)
+            state.commit_replacement_ranks()
 
     @contextmanager
     def mask_remote_ranks(self) -> Generator[None]:

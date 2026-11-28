@@ -412,6 +412,7 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     # It differs from the configured size during fixed-slot replacement after
     # fault-tolerance scale-down has removed a failed suffix rank.
     old_data_parallel_size: int | None = None
+    replacement_data_parallel_ranks: list[int] | None = None
 
 
 class ReconfigureRankType(enum.IntEnum):
