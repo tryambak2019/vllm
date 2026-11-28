@@ -202,7 +202,16 @@ class _Server:
             "2",
             "--enable-eplb",
             "--eplb-config",
-            json.dumps({"num_redundant_experts": self.num_experts}),
+            json.dumps(
+                {
+                    "num_redundant_experts": self.num_experts,
+                    # Modal does not expose /sys/class/net, so NIXL's UCX
+                    # EPLB communicator cannot initialize there. PyNCCL keeps
+                    # weight migration on the two local GPUs while nixl_ep
+                    # remains the elastic token all-to-all backend.
+                    "communicator": "pynccl",
+                }
+            ),
             "--enforce-eager",
             "--dtype",
             "bfloat16",
