@@ -210,6 +210,7 @@ class _Server:
                     # weight migration on the two local GPUs while nixl_ep
                     # remains the elastic token all-to-all backend.
                     "communicator": "pynccl",
+                    "use_async": False,
                 }
             ),
             "--enforce-eager",
