@@ -1,0 +1,148 @@
+name: Build fixed-slot recovery image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: fixed-slot-modal-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-fixed-slot-recovery
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Python overlay on pinned origin image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: validation/vllm-fixed-slot-overlay.Dockerfile
+          target: runtime-overlay
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:fixed-slot-dev
+          build-args: |
+            VLLM_BASE_IMAGE=docker.io/vllm/vllm-openai@sha256:9506521f790c4cd2dc652b373126dd959feeb9810cf865b76966eb96582a5d82
+            VLLM_BASE_COMMIT=70b67cf80585b671b57ea748232ff6c68e7ba4d7
+            VLLM_OVERLAY_COMMIT=${{ github.sha }}
+            VLLM_OVERLAY_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"${manifest}")"
+          if [[ -z "${runnable_digest}" ]]; then
+            runnable_digest="${INDEX_DIGEST}"
+          fi
+          [[ "${runnable_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=${runnable_digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify runtime payload without allocating a GPU
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm --env GITHUB_SHA --entrypoint python3 \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
+          import importlib.metadata as metadata
+          import importlib.util
+          import json
+          import os
+          import torch
+          import vllm
+
+          assert importlib.util.find_spec("nixl_ep") is not None
+          assert os.environ["VLLM_OVERLAY_COMMIT"] == os.environ["GITHUB_SHA"]
+          print(json.dumps({
+              "base_commit": os.environ["VLLM_OVERLAY_BASE_COMMIT"],
+              "cuda": torch.version.cuda,
+              "nixl": metadata.version("nixl"),
+              "overlay_commit": os.environ["VLLM_OVERLAY_COMMIT"],
+              "python": __import__("platform").python_version(),
+              "torch": torch.__version__,
+              "vllm": vllm.__version__,
+          }, sort_keys=True))
+          ' > runtime-inventory.json
+          jq -e '.base_commit and .cuda and .nixl and .overlay_commit and .torch and .vllm' runtime-inventory.json
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$INDEX_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$RUNNABLE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg dockerfile_sha256 "$(sha256sum validation/vllm-fixed-slot-overlay.Dockerfile | cut -d' ' -f1)" \
+            --arg base_image "docker.io/vllm/vllm-openai@sha256:9506521f790c4cd2dc652b373126dd959feeb9810cf865b76966eb96582a5d82" \
+            --arg base_commit "70b67cf80585b671b57ea748232ff6c68e7ba4d7" \
+            --arg required_cuda_architectures "9.0 10.0" \
+            --slurpfile runtime runtime-inventory.json \
+            '{
+              source_sha: $source_sha,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              workflow_url: $workflow_url,
+              dockerfile_sha256: $dockerfile_sha256,
+              base_image: $base_image,
+              base_commit: $base_commit,
+              required_cuda_architectures: $required_cuda_architectures,
+              install_kv_connectors: true,
+              runtime: $runtime[0]
+            }' > image-provenance.json
+          cat image-provenance.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload provenance record
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-slot-image-provenance-${{ github.sha }}
+          path: image-provenance.json
+          if-no-files-found: error
