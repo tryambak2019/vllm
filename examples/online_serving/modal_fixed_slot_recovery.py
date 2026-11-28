@@ -41,16 +41,6 @@ MODEL_REVISION = "ec052fda178e241c7c443468d2fa1db6618996be"
 MODEL_MOUNT = Path("/models")
 MODEL_DIR = MODEL_MOUNT / "qwen1.5-moe-a2.7b-chat"
 RESULTS_MOUNT = Path("/results")
-MODAL_TRANSPORT_ENV = {
-    # Modal exposes eth0 through the kernel but hides /sys/class/net. Pin UCX
-    # to TCP so NIXL does not depend on sysfs-based device discovery.
-    "UCX_NET_DEVICES": "eth0",
-    "UCX_TLS": "tcp,cuda_copy,cuda_ipc,self",
-    "NIXL_UCX_TLS": "tcp,cuda_copy,cuda_ipc,self",
-    "NCCL_IB_DISABLE": "1",
-    "NCCL_SOCKET_IFNAME": "eth0",
-    "GLOO_SOCKET_IFNAME": "eth0",
-}
 
 REGISTRY_IMAGE = os.environ.get("VLLM_IMAGE", DEFAULT_IMAGE)
 image = modal.Image.from_registry(
@@ -239,7 +229,6 @@ class _Server:
             '{"engine_recovery_timeout_sec":120}',
         ]
         env = os.environ.copy()
-        env.update(MODAL_TRANSPORT_ENV)
         env["CUDA_VISIBLE_DEVICES"] = str(self.rank)
         env["PYTHONUNBUFFERED"] = "1"
         if replacement:
@@ -287,7 +276,6 @@ class _Server:
             "environment": {
                 "CUDA_VISIBLE_DEVICES": str(self.rank),
                 "VLLM_ELASTIC_EP_SCALE_UP_LAUNCH": ("1" if self.replacement else None),
-                **MODAL_TRANSPORT_ENV,
             },
             "log_path": str(self.log_path) if self.log_path is not None else None,
         }
