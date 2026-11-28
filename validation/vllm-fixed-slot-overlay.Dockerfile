@@ -32,6 +32,7 @@ COPY vllm/v1/engine/async_llm.py /tmp/vllm-overlay/vllm/v1/engine/async_llm.py
 COPY vllm/v1/engine/core.py /tmp/vllm-overlay/vllm/v1/engine/core.py
 COPY vllm/v1/engine/core_client.py /tmp/vllm-overlay/vllm/v1/engine/core_client.py
 COPY vllm/v1/fault_tolerance/engine_core_sentinel.py /tmp/vllm-overlay/vllm/v1/fault_tolerance/engine_core_sentinel.py
+COPY vllm/v1/worker/gpu/dp_utils.py /tmp/vllm-overlay/vllm/v1/worker/gpu/dp_utils.py
 COPY vllm/v1/worker/sentinel/gpu_worker_sentinel.py /tmp/vllm-overlay/vllm/v1/worker/sentinel/gpu_worker_sentinel.py
 
 RUN python3 - <<'PY'
@@ -52,6 +53,7 @@ RUN set -eu; \
     python3 -m compileall -q "$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent)')"; \
     python3 -c 'import importlib.util; assert importlib.util.find_spec("nixl_ep") is not None'; \
     python3 -c 'from vllm.v1.engine import ReconfigureDistributedRequest as R; assert "old_data_parallel_size" in R.__struct_fields__'; \
+    python3 -c 'import inspect; from vllm.v1.worker.gpu import dp_utils; assert "getattr(get_dp_group()" in inspect.getsource(dp_utils.sync_cudagraph_and_dp_padding)'; \
     rm -rf /tmp/vllm-overlay /tmp/base.sha256
 
 ENV VLLM_OVERLAY_COMMIT=${VLLM_OVERLAY_COMMIT} \

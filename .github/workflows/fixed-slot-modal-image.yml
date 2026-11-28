@@ -97,11 +97,43 @@ jobs:
           import importlib.util
           import json
           import os
+          from types import SimpleNamespace
+          from unittest.mock import patch
+
           import torch
           import vllm
+          from vllm.config.compilation import CUDAGraphMode
+          from vllm.v1.worker.gpu import dp_utils
+          from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
           assert importlib.util.find_spec("nixl_ep") is not None
           assert os.environ["VLLM_OVERLAY_COMMIT"] == os.environ["GITHUB_SHA"]
+
+          def fake_all_reduce(tensor):
+              tensor[:, 1] = tensor[:, 0]
+
+          dp_group = SimpleNamespace(cpu_all_reduce_=fake_all_reduce)
+          parallel_config = SimpleNamespace(
+              enable_fault_tolerance=True,
+              tensor_parallel_size=1,
+          )
+          desc = BatchExecutionDescriptor(
+              cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=2
+          )
+          with patch.object(dp_utils, "get_dp_group", return_value=dp_group):
+              _, sync = dp_utils.sync_cudagraph_and_dp_padding(
+                  cudagraph_manager=None,
+                  desired_batch_desc=desc,
+                  num_tokens=4,
+                  num_reqs=2,
+                  uniform_token_count=None,
+                  dp_size=2,
+                  dp_rank=0,
+                  parallel_config=parallel_config,
+              )
+          assert sync is not None
+          assert sync.num_tokens_across_dp.tolist() == [4, 4]
+
           print(json.dumps({
               "base_commit": os.environ["VLLM_OVERLAY_BASE_COMMIT"],
               "cuda": torch.version.cuda,

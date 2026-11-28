@@ -4,6 +4,7 @@
 allow_skip_drafts flag that lets speculators skip their draft phase
 uniformly across DP ranks."""
 
+from types import SimpleNamespace
 from unittest import mock
 
 from vllm.config.compilation import CUDAGraphMode
@@ -48,6 +49,37 @@ def test_skip_drafts_requires_all_ranks():
     assert not _run_sync(True, False)
     assert not _run_sync(False, True)
     assert not _run_sync(False, False)
+
+
+def test_fault_tolerance_accepts_stateless_dp_group_before_first_failure():
+    """Elastic EP's stateless group has no dead-rank state at startup."""
+
+    def fake_all_reduce(tensor):
+        tensor[:, 1] = tensor[:, 0]
+
+    dp_group = SimpleNamespace(cpu_all_reduce_=fake_all_reduce)
+    parallel_config = SimpleNamespace(
+        enable_fault_tolerance=True,
+        tensor_parallel_size=1,
+    )
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=2
+    )
+
+    with mock.patch.object(dp_utils, "get_dp_group", return_value=dp_group):
+        _, sync = dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=None,
+            desired_batch_desc=desc,
+            num_tokens=4,
+            num_reqs=2,
+            uniform_token_count=None,
+            dp_size=2,
+            dp_rank=0,
+            parallel_config=parallel_config,
+        )
+
+    assert sync is not None
+    assert sync.num_tokens_across_dp.tolist() == [4, 4]
 
 
 def test_dispatch_dp1_returns_no_sync():

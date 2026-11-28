@@ -90,7 +90,12 @@ def sync_cudagraph_and_dp_padding(
         if ft_tp_barrier_required(parallel_config):
             dist.barrier(group=get_tp_group().cpu_group)
 
-        if dead_dp_ranks := get_dp_group().dead_dp_ranks:
+        # Elastic EP uses StatelessGroupCoordinator, which does not call the
+        # stateful coordinator initializer that creates dead_dp_ranks. Before
+        # the first FT recovery instruction there are no dead slots, so treat
+        # the missing attribute as the empty set. The worker sentinel installs
+        # the cumulative set when recovery begins.
+        if dead_dp_ranks := getattr(get_dp_group(), "dead_dp_ranks", set()):
             # Drop the failed ranks' columns so the min / all(==1) agreements
             # below only see ranks that are still running.
             tensor = tensor[:, [r for r in range(dp_size) if r not in dead_dp_ranks]]
