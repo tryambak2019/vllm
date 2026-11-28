@@ -408,6 +408,10 @@ class ReconfigureDistributedRequest(msgspec.Struct):
     new_data_parallel_master_port: int
     new_data_parallel_master_port_list: list[int]
     coord_store_port: int
+    # The number of live ranks contributing weights to this reconfiguration.
+    # It differs from the configured size during fixed-slot replacement after
+    # fault-tolerance scale-down has removed a failed suffix rank.
+    old_data_parallel_size: int | None = None
 
 
 class ReconfigureRankType(enum.IntEnum):

@@ -297,6 +297,11 @@ class EngineCoreClient(ABC):
     async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
         raise NotImplementedError
 
+    async def prepare_fixed_slot_replacement(
+        self, replacement_dp_ranks: list[int], operation_id: str
+    ) -> None:
+        raise NotImplementedError
+
     async def abort_external_elastic_ep(self, error: str) -> None:
         raise NotImplementedError
 
@@ -1774,6 +1779,22 @@ class DPAsyncMPClient(AsyncMPClient):
         )
         await self._get_external_eep_coordinator().prepare(
             cur_data_parallel_size, new_data_parallel_size
+        )
+
+    async def prepare_fixed_slot_replacement(
+        self, replacement_dp_ranks: list[int], operation_id: str
+    ) -> None:
+        parallel_config = self.vllm_config.parallel_config
+        if not parallel_config.enable_fault_tolerance:
+            raise NotImplementedError(
+                "Fixed-slot replacement requires enable_fault_tolerance=True."
+            )
+        cur_data_parallel_size = parallel_config.data_parallel_size
+        await self._get_external_eep_coordinator().prepare(
+            cur_data_parallel_size,
+            cur_data_parallel_size,
+            replacement_dp_ranks=replacement_dp_ranks,
+            operation_id=operation_id,
         )
 
     async def commit_elastic_ep(self) -> None:

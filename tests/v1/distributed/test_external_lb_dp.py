@@ -62,7 +62,12 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
     monkeypatch.setattr(
         coordinator, "_setup_reconfig_bootstrap", lambda: ("127.0.0.1", 12348)
     )
-    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(control_store, 2, 3)
+    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(
+        control_store, 2, 3, operation_id="test-operation"
+    )
+
+    assert epoch == "test-operation"
+    assert bootstrap.old_data_parallel_size == 2
 
     for store in (control_store, reconfig_store):
         # DictStore preserves insertion order: metadata must precede the epoch.
@@ -76,6 +81,34 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
             coordinator, "_get_reconfig_store", lambda store=store: store
         )
         assert coordinator.get_status()["requested_data_parallel_size"] == 3
+    with pytest.raises(ValueError, match="was already used"):
+        coordinator._prepare_reconfig_bootstrap(
+            control_store,
+            cur_data_parallel_size=2,
+            new_data_parallel_size=3,
+            operation_id="test-operation",
+        )
+
+
+def test_external_elastic_ep_fixed_slot_participants():
+    existing, replacements = ExternalElasticEPScaleCoordinator._fixed_slot_participants(
+        2, 0, [1]
+    )
+    assert existing == (0,)
+    assert replacements == (1,)
+
+
+@pytest.mark.parametrize(
+    ("dp_rank", "replacement_ranks", "message"),
+    [(1, [0], "contiguous suffix"), (1, [0, 1], "not a surviving")],
+)
+def test_external_elastic_ep_fixed_slot_rejects_invalid_participants(
+    dp_rank, replacement_ranks, message
+):
+    with pytest.raises(ValueError, match=message):
+        ExternalElasticEPScaleCoordinator._fixed_slot_participants(
+            2, dp_rank, replacement_ranks
+        )
 
 
 def test_external_elastic_ep_calculates_target_expert_redundancy():
@@ -136,6 +169,21 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
 
     with pytest.raises(RuntimeError, match="scale failed"):
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
+
+
+@pytest.mark.asyncio
+async def test_external_elastic_ep_rejects_different_replacement_epoch():
+    coordinator = ExternalElasticEPScaleCoordinator(
+        cast("DPAsyncMPClient", SimpleNamespace())
+    )
+    store = DictStore({coordinator.key("current_epoch"): b"replace-rank-1-new"})
+
+    with pytest.raises(RuntimeError, match="different fixed-slot replacement"):
+        await coordinator._wait_for_bootstrap(
+            store,
+            requested_new_dp_size=2,
+            requested_operation_id="replace-rank-1-expected",
+        )
 
 
 class ExternalLBServerManager:

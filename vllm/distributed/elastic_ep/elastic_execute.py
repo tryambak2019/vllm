@@ -277,7 +277,11 @@ class ElasticEPScalingExecutor:
         self._wait_for_group_cleanup()
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
-        old_dp_size = get_dp_group().world_size
+        old_dp_size = (
+            reconfig_request.old_data_parallel_size
+            if reconfig_request.old_data_parallel_size is not None
+            else get_dp_group().world_size
+        )
         parallel_config = self.worker.vllm_config.parallel_config
         world_size = parallel_config.world_size
         new_world_size_across_dp = world_size * new_dp_size

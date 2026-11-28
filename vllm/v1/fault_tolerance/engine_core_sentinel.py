@@ -367,6 +367,36 @@ class EngineCoreSentinel:
         )
         return self._mark_healthy(ft_request)
 
+    def complete_fixed_slot_replacement(
+        self, recovered_dp_ranks: list[int], operation_id: str
+    ) -> None:
+        """Restore FT bookkeeping after Elastic EP reconnects failed slots."""
+        self.validate_fixed_slot_replacement(recovered_dp_ranks, operation_id)
+        recovered = set(recovered_dp_ranks)
+
+        self.engine.model_executor.collective_rpc(
+            "complete_fixed_slot_replacement",
+            args=(sorted(recovered), operation_id),
+        )
+        self._dead_dp_ranks.difference_update(recovered)
+        logger.info(
+            "[FT] Fixed-slot replacement %s restored ranks %s; remaining dead ranks=%s",
+            operation_id,
+            sorted(recovered),
+            sorted(self._dead_dp_ranks),
+        )
+
+    def validate_fixed_slot_replacement(
+        self, recovered_dp_ranks: list[int], operation_id: str | None
+    ) -> None:
+        """Reject replacement before any topology mutation if FT state differs."""
+        recovered = set(recovered_dp_ranks)
+        if not recovered or recovered != self._dead_dp_ranks:
+            raise ValueError(
+                f"Invalid recovered_dp_ranks {sorted(recovered)} for operation "
+                f"'{operation_id}'; dead_dp_ranks={sorted(self._dead_dp_ranks)}"
+            )
+
     def _prepare_round(
         self, ft_request: FaultToleranceRequest, dead_ranks: set[int] | None = None
     ) -> None:
