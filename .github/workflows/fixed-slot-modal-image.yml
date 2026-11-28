@@ -2,6 +2,14 @@ name: Build fixed-slot recovery image
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - draft/dynamo-vllm-fixed-slot-replacement-modal
+    paths:
+      - .github/workflows/fixed-slot-modal-image.yml
+      - validation/vllm-fixed-slot-overlay.Dockerfile
+      - validation/vllm-fixed-slot-overlay-base.sha256
+      - vllm/**
 
 permissions:
   contents: read
