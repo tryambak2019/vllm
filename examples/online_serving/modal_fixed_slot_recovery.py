@@ -88,7 +88,10 @@ def _request(
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, json.loads(response.read())
+            payload = response.read()
+            if not payload:
+                return response.status, {}
+            return response.status, json.loads(payload)
     except urllib.error.HTTPError as error:
         payload = error.read()
         with contextlib.suppress(json.JSONDecodeError):
