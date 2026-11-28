@@ -68,6 +68,7 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
 
     assert epoch == "test-operation"
     assert bootstrap.old_data_parallel_size == 2
+    assert bootstrap.replacement_data_parallel_ranks is None
 
     for store in (control_store, reconfig_store):
         # DictStore preserves insertion order: metadata must precede the epoch.
@@ -88,6 +89,81 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
             new_data_parallel_size=3,
             operation_id="test-operation",
         )
+
+
+def test_external_elastic_ep_bootstrap_carries_replacement_ranks(monkeypatch):
+    client = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_master_port=12345,
+                _data_parallel_master_port_list=[12346, 12347],
+            )
+        )
+    )
+    coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
+    monkeypatch.setattr(
+        coordinator, "_setup_reconfig_bootstrap", lambda: ("127.0.0.1", 12348)
+    )
+    _, bootstrap = coordinator._prepare_reconfig_bootstrap(
+        DictStore({}),
+        1,
+        2,
+        operation_id="replace-rank-1",
+        replacement_dp_ranks=(1,),
+    )
+
+    assert bootstrap.replacement_data_parallel_ranks == [1]
+
+
+class _RecordingNixlBuffer:
+    def __init__(self):
+        self.calls = []
+
+    def set_tcp_store_group(self, store):
+        self.calls.append(("set_store", store))
+
+    def disconnect_ranks(self, ranks):
+        self.calls.append(("disconnect", ranks))
+
+    def connect_ranks(self, ranks, *, activate):
+        self.calls.append(("connect", ranks, activate))
+
+    def update_mask_buffer(self, rank, *, mask):
+        self.calls.append(("mask", rank, mask))
+
+
+def test_nixl_fixed_slot_replacement_reconnects_same_size_rank(monkeypatch):
+    from vllm.distributed.device_communicators.all2all import _NixlEPBufferState
+
+    buffer = _RecordingNixlBuffer()
+    state = _NixlEPBufferState(buffer, 2, 2, 2, set())
+    store = object()
+    monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
+
+    state.stage_replacement_ranks([1], local_rank=0, store=store)
+    state.commit_replacement_ranks()
+
+    assert buffer.calls == [
+        ("set_store", store),
+        ("disconnect", [1]),
+        ("connect", [1], False),
+        ("mask", 1, False),
+    ]
+    assert state.connected_ep_size == 2
+    assert state.active_ep_size == 2
+    assert state.staged_replacement_ranks == set()
+
+
+def test_nixl_replacement_rank_does_not_reconnect_itself():
+    from vllm.distributed.device_communicators.all2all import _NixlEPBufferState
+
+    buffer = _RecordingNixlBuffer()
+    state = _NixlEPBufferState(buffer, 2, 2, 2, set())
+
+    state.stage_replacement_ranks([1], local_rank=1, store=object())
+
+    assert buffer.calls == []
+    assert state.staged_replacement_ranks == set()
 
 
 def test_external_elastic_ep_fixed_slot_participants():

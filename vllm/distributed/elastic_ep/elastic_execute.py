@@ -296,7 +296,18 @@ class ElasticEPScalingExecutor:
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
-        all2all_manager.stage_ep_size()
+        replacement_ep_ranks = None
+        if replacement_dp_ranks := reconfig_request.replacement_data_parallel_ranks:
+            ep_ranks_per_dp = (
+                parallel_config.tensor_parallel_size
+                * parallel_config.prefill_context_parallel_size
+            )
+            replacement_ep_ranks = [
+                dp_rank * ep_ranks_per_dp + offset
+                for dp_rank in replacement_dp_ranks
+                for offset in range(ep_ranks_per_dp)
+            ]
+        all2all_manager.stage_ep_size(replacement_ep_ranks)
         if not self._can_reuse_fused_moe_kernel():
             self.stage_standby_moe_quant_methods(all2all_manager)
         self._prepare_eplb_communicator(get_standby_eplb_group())

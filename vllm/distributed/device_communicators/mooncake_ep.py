@@ -142,7 +142,7 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
         if target_ep_size > state.connected_ep_size:
             self._connect_to_ep_size(target_ep_size, make_active=False)
 
-    def stage_ep_size(self) -> None:
+    def stage_ep_size(self, replacement_ep_ranks: list[int] | None = None) -> None:
         with MooncakeEPAll2AllManager._lock:
             self._stage_ep_size()
 

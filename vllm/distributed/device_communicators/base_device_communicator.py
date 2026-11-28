@@ -182,7 +182,7 @@ class All2AllManagerBase:
     def destroy(self):
         pass
 
-    def stage_ep_size(self) -> None:
+    def stage_ep_size(self, replacement_ep_ranks: list[int] | None = None) -> None:
         pass
 
     def commit_ep_size(self) -> None:
