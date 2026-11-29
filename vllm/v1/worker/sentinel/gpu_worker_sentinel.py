@@ -222,7 +222,9 @@ class WorkerSentinel:
         self, recovered_dp_ranks: list[int], operation_id: str
     ) -> None:
         """Re-enable normal EPLB/DP behavior after replacement commit."""
-        get_dp_group().dead_dp_ranks.difference_update(recovered_dp_ranks)
+        dead_dp_ranks = getattr(get_dp_group(), "dead_dp_ranks", None)
+        if dead_dp_ranks is not None:
+            dead_dp_ranks.difference_update(recovered_dp_ranks)
         self.worker.model_runner.eep_eplb_suppressed = False
         reset_eplb_async_state(self.worker.model_runner)
         logger.info(
