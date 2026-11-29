@@ -104,11 +104,13 @@ jobs:
           import vllm
           from vllm.config.compilation import CUDAGraphMode
           from vllm.distributed.device_communicators.all2all import _NixlEPBufferState
+          from vllm.v1.worker.gpu_worker import Worker
           from vllm.v1.worker.gpu import dp_utils
           from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
           assert importlib.util.find_spec("nixl_ep") is not None
           assert os.environ["VLLM_OVERLAY_COMMIT"] == os.environ["GITHUB_SHA"]
+          assert hasattr(Worker, "complete_fixed_slot_replacement")
 
           def fake_all_reduce(tensor):
               tensor[:, 1] = tensor[:, 0]
