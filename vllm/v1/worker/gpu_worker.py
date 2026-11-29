@@ -648,6 +648,14 @@ class Worker(WorkerBase):
         assert self.worker_sentinel is not None
         return self.worker_sentinel.handle_command(ft_request)
 
+    def complete_fixed_slot_replacement(
+        self, recovered_dp_ranks: list[int], operation_id: str
+    ) -> None:
+        assert self.worker_sentinel is not None
+        self.worker_sentinel.complete_fixed_slot_replacement(
+            recovered_dp_ranks, operation_id
+        )
+
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
