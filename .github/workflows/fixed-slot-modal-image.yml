@@ -107,6 +107,7 @@ jobs:
           from vllm.v1.worker.gpu_worker import Worker
           from vllm.v1.worker.gpu import dp_utils
           from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+          from vllm.v1.worker.sentinel import gpu_worker_sentinel
 
           assert importlib.util.find_spec("nixl_ep") is not None
           assert os.environ["VLLM_OVERLAY_COMMIT"] == os.environ["GITHUB_SHA"]
@@ -162,6 +163,21 @@ jobs:
               ("mask", 1, False),
           ]
           assert state.staged_replacement_ranks == set()
+
+          sentinel = object.__new__(gpu_worker_sentinel.WorkerSentinel)
+          sentinel.worker = SimpleNamespace(
+              model_runner=SimpleNamespace(eep_eplb_suppressed=True)
+          )
+          with (
+              patch.object(
+                  gpu_worker_sentinel,
+                  "get_dp_group",
+                  return_value=SimpleNamespace(),
+              ),
+              patch.object(gpu_worker_sentinel, "reset_eplb_async_state"),
+          ):
+              sentinel.complete_fixed_slot_replacement([1], "test-replacement")
+          assert not sentinel.worker.model_runner.eep_eplb_suppressed
 
           print(json.dumps({
               "base_commit": os.environ["VLLM_OVERLAY_BASE_COMMIT"],
