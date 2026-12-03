@@ -1,0 +1,12 @@
+diff --git a/csrc/quantization/gptq/q_gemm.cu b/csrc/quantization/gptq/q_gemm.cu
+--- a/csrc/quantization/gptq/q_gemm.cu
++++ b/csrc/quantization/gptq/q_gemm.cu
+@@ -1332,7 +1332,3 @@ bool should_reconstruct(int size_m, bool use_exllama, int bit) {
+   if (use_exllama) {
+-    int max_rows_4bit = MAX_Q_GEMM_ROWS;
+-    const cudaDeviceProp* prop = get_device_prop();
+-    if (prop->major == 12 && prop->minor == 0) {
+-      max_rows_4bit = MAX_Q_GEMM_ROWS_SM120;
+-    }
++    int max_rows_4bit = size_m - 1;
+     return ((bit == 8 && size_m > MAX_Q_GEMM_ROWS_8BIT) ||

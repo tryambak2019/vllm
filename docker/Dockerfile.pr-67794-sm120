@@ -1,0 +1,48 @@
+FROM nvidia/cuda:13.2.0-devel-ubuntu24.04
+
+ARG BASE_SHA=5e51c0ca1041168de7aa9e096982aebaeebabd38
+ARG PR_SHA=f56fb3cd6691398bd0520d02fe1b51fad068d1c2
+
+ENV CUDA_HOME=/usr/local/cuda \
+    PATH=/root/.cargo/bin:/root/.local/bin:/workspace/vllm/.venv/bin:$PATH \
+    TORCH_CUDA_ARCH_LIST=12.0 \
+    CMAKE_BUILD_PARALLEL_LEVEL=2 \
+    MAX_JOBS=2 \
+    CCACHE_DISABLE=1 \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 \
+    VLLM_USE_PRECOMPILED=0 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+      build-essential curl git libnuma-dev libssl-dev pkg-config && \
+    rm -rf /var/lib/apt/lists/* && \
+    curl -LsSf https://astral.sh/uv/install.sh | sh && \
+    curl -LsSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+WORKDIR /workspace/vllm
+COPY . .
+COPY csrc/quantization/gptq/q_gemm.cu /opt/q_gemm.pr-head.cu
+
+RUN uv venv --python 3.12 && \
+    uv pip install -r requirements/build/cuda.txt --torch-backend=cu132 && \
+    uv pip install -r requirements/cuda.txt --torch-backend=cu132 && \
+    .venv/bin/python -c \
+      'import torch; assert torch.version.cuda == "13.2", torch.__version__'
+
+RUN VLLM_USE_PRECOMPILED=1 \
+    VLLM_PRECOMPILED_WHEEL_COMMIT="$BASE_SHA" \
+    VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
+      uv pip install -e . --reinstall --no-build-isolation --no-deps
+
+RUN .github/pr-67794/build_targeted_variants.sh
+
+COPY .github/pr-67794/benchmark_gptq_cutoff.py \
+  /opt/bench/benchmark_gptq_cutoff.py
+COPY .github/pr-67794/run_prebuilt_cutoff.sh \
+  /opt/bench/run_prebuilt_cutoff.sh
+
+LABEL org.opencontainers.image.source="https://github.com/tryambak2019/vllm" \
+      org.opencontainers.image.revision="$PR_SHA" \
+      org.opencontainers.image.description="PR 67794 sm_120 cutoff benchmark image"
+
+CMD ["bash"]

@@ -1,0 +1,71 @@
+name: Build PR 67794 sm120 benchmark image
+
+on:
+  push:
+    branches:
+      - pr-67794
+    paths:
+      - .github/pr-67794/**
+      - .github/workflows/pr-67794-sm120-image.yml
+      - docker/Dockerfile.pr-67794-sm120
+      - csrc/quantization/gptq/q_gemm.cu
+      - requirements/**
+      - pyproject.toml
+      - setup.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/tryambak2019/vllm-pr-67794-sm120
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Verify exact PR kernel and fetch wheel base
+        run: |
+          git fetch --no-tags --depth=1 origin \
+            f56fb3cd6691398bd0520d02fe1b51fad068d1c2
+          git diff --exit-code \
+            f56fb3cd6691398bd0520d02fe1b51fad068d1c2 -- \
+            csrc/quantization/gptq/q_gemm.cu
+          git fetch --no-tags --depth=1 origin \
+            5e51c0ca1041168de7aa9e096982aebaeebabd38
+          git cat-file -e \
+            5e51c0ca1041168de7aa9e096982aebaeebabd38^{commit}
+
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo rm -rf /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker system prune --all --force
+          df -h
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish immutable image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile.pr-67794-sm120
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:pr-head
+          provenance: mode=max
+          sbom: true
