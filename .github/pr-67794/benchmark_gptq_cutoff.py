@@ -50,6 +50,12 @@ def main() -> None:
     parser.add_argument("--trials", type=int, default=7)
     args = parser.parse_args()
 
+    from cupti import cupti  # noqa: F401
+
+    cupti_version = importlib.metadata.version("cupti-python")
+    if int(cupti_version.split(".")[0]) < 13:
+        raise RuntimeError(f"cupti-python {cupti_version} is older than 13")
+
     size_k, size_n, group_size = 4096, 4096, 128
     size_ms = (32, 50, 64)
     torch.manual_seed(20261203)
@@ -114,12 +120,6 @@ def main() -> None:
         ramp_calls += 100
 
     state_before_timing = gpu_state()
-    from cupti import cupti  # noqa: F401
-
-    cupti_version = importlib.metadata.version("cupti-python")
-    if int(cupti_version.split(".")[0]) < 13:
-        raise RuntimeError(f"cupti-python {cupti_version} is older than 13")
-
     results = []
     for size_m, input_x in inputs.items():
         trials_us = [

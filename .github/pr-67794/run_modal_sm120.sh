@@ -9,6 +9,8 @@ readonly pr_head=f56fb3cd6691398bd0520d02fe1b51fad068d1c2
 readonly gpu=RTX-PRO-6000
 readonly volume=vllm-pr-67794-results
 readonly image=${MODAL_IMAGE:?Set MODAL_IMAGE to the immutable GHCR image tag.}
+readonly run_id="cutoff-prebuilt-$(date -u +%Y%m%dT%H%M%SZ)"
+readonly artifact_root="$repo_root/.artifacts/$run_id"
 
 [[ "$repo_root" == /Users/happyuser/Desktop/vllm-pr-67794 ]] || {
   printf 'Run this only from the PR #67794 worktree.\n' >&2
@@ -48,6 +50,7 @@ cd /workspace/vllm
 /opt/bench/run_prebuilt_cutoff.sh
 sync
 EOF
+remote_program="export RESULT_RUN_ID='$run_id'"$'\n'"$remote_program"
 
 encoded_program=$(printf '%s' "$remote_program" | base64 | tr -d '\n')
 "${modal[@]}" shell \
@@ -58,3 +61,14 @@ encoded_program=$(printf '%s' "$remote_program" | base64 | tr -d '\n')
   --volume "$volume" \
   --no-pty \
   --cmd "printf %s $encoded_program | base64 -d | bash"
+
+mkdir -p "$artifact_root"
+"${modal[@]}" volume get "$volume" "/$run_id" "$artifact_root"
+for result in fused-a reconstruct fused-b cost; do
+  [[ -n $(find "$artifact_root" -name "$result.json" -type f -size +0c \
+    -print -quit) ]] || {
+    printf 'Missing result artifact: %s.json\n' "$result" >&2
+    exit 1
+  }
+done
+printf 'Downloaded verified result set to %s\n' "$artifact_root"

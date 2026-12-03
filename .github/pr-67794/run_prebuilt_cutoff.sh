@@ -5,7 +5,8 @@ set -euo pipefail
 
 readonly pr_sha='f56fb3cd6691398bd0520d02fe1b51fad068d1c2'
 readonly benchmark='/opt/bench/benchmark_gptq_cutoff.py'
-readonly result_root="$RESULTS_DIR/cutoff-prebuilt-$(date -u +%Y%m%dT%H%M%SZ)"
+readonly run_id="${RESULT_RUN_ID:-cutoff-prebuilt-$(date -u +%Y%m%dT%H%M%SZ)}"
+readonly result_root="$RESULTS_DIR/$run_id"
 readonly variants='/opt/vllm-variants'
 readonly extension_relpath="$(cat "$variants/extension-path")"
 readonly extension_name="$(basename "$extension_relpath")"

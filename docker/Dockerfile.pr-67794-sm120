@@ -26,6 +26,7 @@ COPY csrc/quantization/gptq/q_gemm.cu /opt/q_gemm.pr-head.cu
 RUN uv venv --python 3.12 && \
     uv pip install -r requirements/build/cuda.txt --torch-backend=cu132 && \
     uv pip install -r requirements/cuda.txt --torch-backend=cu132 && \
+    uv pip install cupti-python==13.5.0 && \
     .venv/bin/python -c \
       'import torch; assert torch.version.cuda == "13.2", torch.__version__'
 
