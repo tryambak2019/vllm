@@ -82,6 +82,9 @@ jobs:
             max_jobs=4
           provenance: false
 
+      - name: Reclaim runner disk after base checkpoint
+        run: docker buildx prune --all --force
+
       - name: Checkpoint current-main wheel
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -102,6 +105,9 @@ jobs:
             torch_cuda_arch_list=8.9
             max_jobs=4
           provenance: false
+
+      - name: Reclaim runner disk after wheel checkpoint
+        run: docker buildx prune --all --force
 
       - name: Build and push runtime image
         id: build
