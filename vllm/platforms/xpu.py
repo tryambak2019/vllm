@@ -176,9 +176,36 @@ class XPUPlatform(Platform):
         return AttentionBackendEnum.FLASH_ATTN.get_path()
 
     @classmethod
+    def _get_attn_backend_invalid_reasons(
+        cls,
+        backend: "AttentionBackendEnum",
+        attn_selector_config: "AttentionSelectorConfig",
+    ) -> list[str]:
+        return backend.get_class().validate_configuration(
+            device_capability=cls.get_device_capability(),  # type: ignore[arg-type]
+            **attn_selector_config._asdict(),
+        )
+
+    @classmethod
+    def _get_validated_attn_backend_path(
+        cls,
+        backend: "AttentionBackendEnum",
+        attn_selector_config: "AttentionSelectorConfig",
+    ) -> str:
+        invalid_reasons = cls._get_attn_backend_invalid_reasons(
+            backend, attn_selector_config
+        )
+        if invalid_reasons:
+            raise ValueError(
+                f"{backend.name} on XPU is not valid for this configuration: "
+                f"{invalid_reasons}"
+            )
+        return backend.get_path()
+
+    @classmethod
     def get_attn_backend_cls(
         cls,
-        selected_backend: "AttentionBackendEnum",
+        selected_backend: "AttentionBackendEnum | None",
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
     ) -> str:
@@ -225,7 +252,9 @@ class XPUPlatform(Platform):
             return AttentionBackendEnum.FLASH_ATTN_MLA.get_path()
         if selected_backend == AttentionBackendEnum.TRITON_ATTN:
             logger.debug_once("Using Triton backend.")
-            return AttentionBackendEnum.TRITON_ATTN.get_path()
+            return cls._get_validated_attn_backend_path(
+                AttentionBackendEnum.TRITON_ATTN, attn_selector_config
+            )
         elif attn_selector_config.use_batch_invariant:
             # Flash Attention on XPU has not been validated for batch
             # invariance. Honor an explicit Flash Attention request;
@@ -244,7 +273,9 @@ class XPUPlatform(Platform):
                 "VLLM_BATCH_INVARIANT is enabled. Using Triton Attention "
                 "backend on XPU, which implements batch-invariant kernels."
             )
-            return AttentionBackendEnum.TRITON_ATTN.get_path()
+            return cls._get_validated_attn_backend_path(
+                AttentionBackendEnum.TRITON_ATTN, attn_selector_config
+            )
         elif attn_selector_config.use_mm_prefix:
             # Flash Attention on XPU has no FA4 kernel, so it cannot apply the
             # multimodal prefix-LM bidirectional mask. Honor an explicit Flash
@@ -286,14 +317,21 @@ class XPUPlatform(Platform):
                 "Flash Attention on XPU does not support multimodal prefix-LM "
                 "attention. Falling back to Triton Attention backend."
             )
-            return AttentionBackendEnum.TRITON_ATTN.get_path()
+            return cls._get_validated_attn_backend_path(
+                AttentionBackendEnum.TRITON_ATTN, attn_selector_config
+            )
         elif dtype == torch.float32:
             logger.warning_once(
                 "Flash Attention on XPU does not support float32 dtype. "
                 "Falling back to Triton Attention backend."
             )
-            return AttentionBackendEnum.TRITON_ATTN.get_path()
+            return cls._get_validated_attn_backend_path(
+                AttentionBackendEnum.TRITON_ATTN, attn_selector_config
+            )
         elif selected_backend == AttentionBackendEnum.FLASH_ATTN:
+            cls._get_validated_attn_backend_path(
+                AttentionBackendEnum.FLASH_ATTN, attn_selector_config
+            )
             return cls._get_flash_attn_path(attn_selector_config.block_size)
         elif selected_backend:
             raise ValueError(
@@ -301,6 +339,18 @@ class XPUPlatform(Platform):
                 f"with use_mla: {attn_selector_config.use_mla}"
             )
 
+        invalid_reasons = cls._get_attn_backend_invalid_reasons(
+            AttentionBackendEnum.FLASH_ATTN, attn_selector_config
+        )
+        if invalid_reasons:
+            logger.info_once(
+                "Flash Attention on XPU is not valid for this configuration "
+                "(%s); falling back to Triton Attention.",
+                tuple(invalid_reasons),
+            )
+            return cls._get_validated_attn_backend_path(
+                AttentionBackendEnum.TRITON_ATTN, attn_selector_config
+            )
         return cls._get_flash_attn_path(attn_selector_config.block_size)
 
     @classmethod

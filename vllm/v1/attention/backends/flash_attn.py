@@ -567,6 +567,8 @@ class FlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+        if current_platform.is_xpu():
+            return True
         return capability >= DeviceCapability(8, 0)
 
     @classmethod

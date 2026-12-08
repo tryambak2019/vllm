@@ -325,11 +325,14 @@ steps:
   - vllm/transformers_utils/
   - vllm/utils/
   - vllm/v1/
+  - tests/platforms/test_xpu.py
   - tests/test_regression
   commands:
   - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'pytest -v -s tests/test_regression.py'
+      'pytest -v -s
+      tests/platforms/test_xpu.py
+      tests/test_regression.py'
 
 - label: ":intel: (BMG) Metrics, Tracing (2 GPUs)"
   key: metrics-tracing-2-gpus
