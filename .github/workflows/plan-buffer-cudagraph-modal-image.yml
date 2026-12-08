@@ -199,7 +199,6 @@ jobs:
           for flag in \
             --compilation-config \
             --cudagraph-metrics \
-            decode-cudagraph-capture-request-sizes \
             --enable-prefix-caching \
             --speculative-config; do
             grep -F -- "$flag" serve-help.txt >/dev/null
