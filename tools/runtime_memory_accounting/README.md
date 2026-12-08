@@ -4,6 +4,11 @@ This directory provides reproducible infrastructure for testing runtime GPU
 memory commitment and ownership accounting. It does not implement that
 accounting and it does not allocate a GPU by itself.
 
+The current-main duplicate and design audit is in
+[`ownership_gap_audit.md`](ownership_gap_audit.md). Its conclusion is to pause
+the broad implementation and coordinate a narrower, read-only reporting scope
+with the owners of existing memory-accounting and sleep-lifecycle work.
+
 ## Assumptions
 
 - The baseline is the merge base of the candidate branch and `upstream/main`.
