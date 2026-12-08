@@ -1,26 +1,20 @@
-name: Build PR 72884 validation image
+name: Build PR 72884 validation image v2
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - validation/pr-72884-cudagraph-exec-reuse
-    paths:
-      - .github/workflows/pr-72884-modal-image.yml
-      - validation/cudagraph_exec_reuse_gpu.py
-      - validation/modal_pr_72884_cudagraph_exec_reuse.py
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: pr-72884-validation-image
+  group: pr-72884-validation-image-v2
   cancel-in-progress: false
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-pr-72884
   SOURCE_SHA: 04b887f78cbe9a21eb9ced73c1341f4abe70bbe6
+  SOURCE_CONTEXT: https://github.com/${{ github.repository }}.git#04b887f78cbe9a21eb9ced73c1341f4abe70bbe6
   NATIVE_BOUNDARY: f038c5c4d993ba38e102c50ae782a9e18f22ca16
 
 jobs:
@@ -79,14 +73,14 @@ jobs:
       - name: Checkpoint dependency foundation
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          context: .
+          context: ${{ env.SOURCE_CONTEXT }}
           file: docker/Dockerfile
           target: base
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-base
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          tags: ${{ env.IMAGE_NAME }}:stage-v2-base
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-base,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             torch_cuda_arch_list=8.9
             max_jobs=4
@@ -98,17 +92,18 @@ jobs:
       - name: Checkpoint exact-source wheel
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          context: .
+          context: ${{ env.SOURCE_CONTEXT }}
           file: docker/Dockerfile
           target: build
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ env.SOURCE_SHA }}
+          tags: ${{ env.IMAGE_NAME }}:stage-v2-wheel-${{ env.SOURCE_SHA }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-wheel,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
+            BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
             VLLM_USE_PRECOMPILED=${{ steps.native.outputs.use_precompiled }}
             VLLM_MERGE_BASE_COMMIT=${{ env.NATIVE_BOUNDARY }}
             VLLM_MAIN_CUDA_VERSION=13.2
@@ -150,20 +145,21 @@ jobs:
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          context: .
+          context: ${{ env.SOURCE_CONTEXT }}
           file: docker/Dockerfile
           target: vllm-openai
           platforms: linux/amd64
           push: true
           tags: |
             ${{ env.IMAGE_NAME }}:source-${{ env.SOURCE_SHA }}
-            ${{ env.IMAGE_NAME }}:validation-latest
+            ${{ env.IMAGE_NAME }}:validation-v2-latest
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime,mode=min,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-runtime
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-v2-runtime,mode=min,image-manifest=true,oci-mediatypes=true
           build-args: |
+            BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
             VLLM_USE_PRECOMPILED=${{ needs.checkpoints.outputs.use_precompiled }}
             VLLM_MERGE_BASE_COMMIT=${{ env.NATIVE_BOUNDARY }}
             VLLM_MAIN_CUDA_VERSION=13.2
