@@ -1,0 +1,234 @@
+name: Build PR 72884 validation image
+
+on:
+  push:
+    branches:
+      - validation/pr-72884-cudagraph-exec-reuse
+    paths:
+      - .github/workflows/pr-72884-modal-image.yml
+      - validation/cudagraph_exec_reuse_gpu.py
+      - validation/modal_pr_72884_cudagraph_exec_reuse.py
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: pr-72884-validation-image
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-pr-72884
+  SOURCE_SHA: 04b887f78cbe9a21eb9ced73c1341f4abe70bbe6
+  NATIVE_BOUNDARY: f038c5c4d993ba38e102c50ae782a9e18f22ca16
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out the exact PR commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source and precompiled-extension boundary
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$NATIVE_BOUNDARY" HEAD
+          blocking_paths=(
+            csrc cmake CMakeLists.txt pyproject.toml
+            vllm/_custom_ops.py vllm/_cpu_ops.py
+          )
+          if [[ -n "$(git diff --name-only "$NATIVE_BOUNDARY"..HEAD -- "${blocking_paths[@]}")" ]]; then
+            echo "Native sources changed after $NATIVE_BOUNDARY" >&2
+            git diff --name-only "$NATIVE_BOUNDARY"..HEAD -- "${blocking_paths[@]}" >&2
+            exit 1
+          fi
+
+      - name: Select a safe native build path
+        id: native
+        run: |
+          set -euo pipefail
+          metadata="https://wheels.vllm.ai/${NATIVE_BOUNDARY}/cu132/vllm/metadata.json"
+          if curl --fail --silent --show-error "$metadata" |
+            jq -e 'any(.[]; .package_name == "vllm" and (.platform_tag | contains("x86_64")))' >/dev/null; then
+            echo 'use_precompiled=1' >> "$GITHUB_OUTPUT"
+            echo "Using the published native wheel from $NATIVE_BOUNDARY"
+          else
+            echo 'use_precompiled=' >> "$GITHUB_OUTPUT"
+            echo "No compatible wheel at $NATIVE_BOUNDARY; compiling SM 8.9 once"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkpoint dependency foundation
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-base
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after base checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint exact-source wheel
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ env.SOURCE_SHA }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=${{ steps.native.outputs.use_precompiled }}
+            VLLM_MERGE_BASE_COMMIT=${{ env.NATIVE_BOUNDARY }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after wheel checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Build and push exact-source runtime
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: vllm-openai
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:source-${{ env.SOURCE_SHA }}
+            ${{ env.IMAGE_NAME }}:validation-latest
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=${{ steps.native.outputs.use_precompiled }}
+            VLLM_MERGE_BASE_COMMIT=${{ env.NATIVE_BOUNDARY }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            VLLM_BUILD_COMMIT=${{ env.SOURCE_SHA }}
+            VLLM_BUILD_PIPELINE=github-actions
+            VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:source-${{ env.SOURCE_SHA }}
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"$manifest")"
+          if [[ -z "$runnable_digest" ]]; then
+            runnable_digest="$INDEX_DIGEST"
+          fi
+          [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify runtime payload without a GPU
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python3 \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
+          import json
+          import os
+
+          import torch
+          from cuda.bindings import runtime
+          from vllm.config import CompilationConfig
+          from vllm.v1.worker.gpu.cudagraph_exec_pool import FullCUDAGraphExecPool
+
+          config = CompilationConfig(cudagraph_exec_reuse=True)
+          assert config.cudagraph_exec_reuse
+          assert os.environ["VLLM_BUILD_COMMIT"] == "${{ env.SOURCE_SHA }}"
+          assert hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph_exec")
+          assert hasattr(runtime, "cudaGraphExecUpdate")
+          print(json.dumps({
+              "build_commit": os.environ["VLLM_BUILD_COMMIT"],
+              "cuda": torch.version.cuda,
+              "pool": FullCUDAGraphExecPool.__name__,
+              "torch": torch.__version__,
+          }, sort_keys=True))
+          ' > runtime-inventory.json
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg source_sha "$SOURCE_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg native_boundary "$NATIVE_BOUNDARY" \
+            --arg use_precompiled '${{ steps.native.outputs.use_precompiled }}' \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile runtime runtime-inventory.json \
+            '{
+              source_sha: $source_sha,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              native_source_boundary: $native_boundary,
+              used_precompiled_extension: ($use_precompiled == "1"),
+              cuda_architecture: "8.9",
+              workflow_url: $workflow_url,
+              runtime: $runtime[0]
+            }' > image-provenance.json
+
+      - name: Upload image provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pr-72884-image-${{ env.SOURCE_SHA }}
+          path: |
+            image-provenance.json
+            runtime-inventory.json
+          if-no-files-found: error
+          retention-days: 30
