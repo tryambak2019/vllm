@@ -139,6 +139,9 @@ jobs:
           provenance: mode=max
           sbom: true
 
+      - name: Reclaim runner disk before runtime verification
+        run: docker buildx prune --all --force
+
       - name: Resolve runnable Linux AMD64 digest
         id: digest
         env:
@@ -190,7 +193,7 @@ jobs:
               "vllm": vllm.__version__,
           }, sort_keys=True))
           ' > runtime-inventory.json
-          docker run --rm --entrypoint vllm \
+          docker run --rm --env VLLM_TARGET_DEVICE=cpu --entrypoint vllm \
             "${IMAGE_NAME}@${RUNNABLE_DIGEST}" serve --help=all \
             > serve-help.txt
           for flag in \
