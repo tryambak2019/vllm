@@ -16,7 +16,7 @@ on:
       cuda_arch_list:
         description: CUDA architectures to compile
         required: true
-        default: "8.9 12.0"
+        default: "12.0"
         type: string
       max_jobs:
         description: Maximum parallel build jobs
@@ -48,7 +48,7 @@ jobs:
         id: image
         shell: bash
         env:
-          CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list || '8.9 12.0' }}
+          CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list || '12.0' }}
           MAX_JOBS: ${{ inputs.max_jobs || '2' }}
           REQUESTED_SOURCE: ${{ inputs.source_ref }}
         run: |
@@ -66,13 +66,16 @@ jobs:
             git -C harness fetch --no-tags vllm-upstream main
             source_sha=$(git -C harness merge-base HEAD vllm-upstream/main)
           fi
+          arch_key=${CUDA_ARCH_LIST//./}
+          arch_key=${arch_key// /-}
           repository="ghcr.io/$owner/vllm-runtime-memory-validation"
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "cuda_arch_list=$CUDA_ARCH_LIST" >> "$GITHUB_OUTPUT"
           echo "max_jobs=$MAX_JOBS" >> "$GITHUB_OUTPUT"
-          echo "base_image=$repository:base-$source_sha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          echo "image=$repository:$source_sha" >> "$GITHUB_OUTPUT"
-          echo "cache=$repository:buildcache-cu132-py314" >> "$GITHUB_OUTPUT"
+          echo "base_image=$repository:base-$source_sha-$arch_key-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "image=$repository:$source_sha-$arch_key" >> "$GITHUB_OUTPUT"
+          echo "checkpoint_prefix=$repository:checkpoint-$source_sha-$arch_key" >> "$GITHUB_OUTPUT"
+          echo "cache_prefix=$repository:cache-cu132-py314-$arch_key" >> "$GITHUB_OUTPUT"
 
       - name: Check out the baseline revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,16 +113,118 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and cache the exact vLLM test image
+      - name: Checkpoint build dependencies
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: source
           file: source/docker/Dockerfile
-          target: test
+          target: base
+          push: true
+          tags: ${{ steps.image.outputs.checkpoint_prefix }}-base
+          cache-from: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base,mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Checkpoint CUDA extensions
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: csrc-build
+          push: true
+          tags: ${{ steps.image.outputs.checkpoint_prefix }}-csrc
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-csrc
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-csrc,mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Checkpoint Rust frontend
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: rust-build
+          push: true
+          tags: ${{ steps.image.outputs.checkpoint_prefix }}-rust
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-rust
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-rust,mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Checkpoint EP extensions
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: extensions-build
+          push: true
+          tags: ${{ steps.image.outputs.checkpoint_prefix }}-extensions
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-extensions
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-extensions,mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Checkpoint exact vLLM wheel
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: build
+          push: true
+          tags: ${{ steps.image.outputs.checkpoint_prefix }}-wheel
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-csrc
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-rust
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-extensions
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-wheel
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-wheel,mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Checkpoint runtime dependencies
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: vllm-runtime-base
+          push: true
+          tags: ${{ steps.image.outputs.checkpoint_prefix }}-runtime
+          cache-from: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-runtime
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-runtime,mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Assemble exact vLLM runtime image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: vllm-base
           push: true
           tags: ${{ steps.image.outputs.base_image }}
-          cache-from: type=registry,ref=${{ steps.image.outputs.cache }}
-          cache-to: type=registry,ref=${{ steps.image.outputs.cache }},mode=max
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-base
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-csrc
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-rust
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-extensions
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-wheel
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-runtime
+            type=registry,ref=${{ steps.image.outputs.cache_prefix }}-image
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache_prefix }}-image,mode=max
           build-args: |
             max_jobs=${{ steps.image.outputs.max_jobs }}
             torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}

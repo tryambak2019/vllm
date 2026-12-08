@@ -23,10 +23,12 @@ the branch's merge base with `vllm-project/vllm@main`. Once the workflow exists
 on the repository's default branch, a manual run instead requires the audited
 baseline commit as `source_ref`; branch names and abbreviated hashes are
 rejected. The workflow checks out the harness and upstream baseline separately,
-builds the baseline's `docker/Dockerfile` `test` target, pushes an intermediate
-exact-commit image, then adds only the validation helper and build identity from
-this branch. Its expensive BuildKit layers are stored in a GHCR registry cache
-and reused by later builds.
+builds the baseline's `docker/Dockerfile` stages as separately pushed
+checkpoints, assembles the smaller `vllm-base` runtime target, then adds only
+the validation helper and build identity from this branch. The default build
+compiles only SM120. Every successful dependency, CUDA, Rust, EP-extension,
+wheel, and runtime checkpoint has its own GHCR registry cache, so a later-stage
+failure resumes after the last completed step.
 
 Copy the digest-pinned image reference from the workflow summary. Modal must be
 able to read the GHCR package, so make the package public or configure registry
@@ -61,7 +63,7 @@ tools/runtime_memory_accounting/run_modal.sh run-baseline -- COMMAND ARGUMENTS
 tools/runtime_memory_accounting/run_modal.sh run-candidate -- COMMAND ARGUMENTS
 ```
 
-The default target is one L4 (`compute_capability=8.9`). Override
+The default target is one RTX PRO 6000 (`compute_capability=12.0`). Override
 `MODAL_GPU`, `MODAL_EXPECTED_GPU_NAME`, and
 `MODAL_EXPECTED_COMPUTE_CAPABILITY` together for another GPU class.
 

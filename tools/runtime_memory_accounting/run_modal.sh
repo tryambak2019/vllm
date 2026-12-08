@@ -8,9 +8,9 @@ readonly expected_branch=${EXPECTED_BRANCH:-runtime-memory-commitment-report}
 readonly base_commit=${VLLM_BASE_COMMIT:-$(git -C "$repo_root" merge-base HEAD upstream/main)}
 readonly candidate_commit=$(git -C "$repo_root" rev-parse HEAD)
 readonly image=${MODAL_IMAGE:-}
-readonly gpu=${MODAL_GPU:-L4}
-readonly expected_gpu_name=${MODAL_EXPECTED_GPU_NAME:-L4}
-readonly expected_compute_capability=${MODAL_EXPECTED_COMPUTE_CAPABILITY:-8.9}
+readonly gpu=${MODAL_GPU:-RTX-PRO-6000}
+readonly expected_gpu_name=${MODAL_EXPECTED_GPU_NAME:-RTX PRO 6000}
+readonly expected_compute_capability=${MODAL_EXPECTED_COMPUTE_CAPABILITY:-12.0}
 readonly results_volume=${MODAL_RESULTS_VOLUME:-vllm-runtime-memory-results}
 readonly model_volume=${MODAL_MODEL_VOLUME:-vllm-runtime-memory-models}
 readonly cache_volume=${MODAL_CACHE_VOLUME:-vllm-runtime-memory-cache}
@@ -39,9 +39,9 @@ Required for GPU modes:
   MODAL_IMAGE=ghcr.io/OWNER/vllm-runtime-memory-validation@sha256:DIGEST
 
 Optional:
-  MODAL_GPU=L4
-  MODAL_EXPECTED_GPU_NAME=L4
-  MODAL_EXPECTED_COMPUTE_CAPABILITY=8.9
+  MODAL_GPU=RTX-PRO-6000
+  MODAL_EXPECTED_GPU_NAME='RTX PRO 6000'
+  MODAL_EXPECTED_COMPUTE_CAPABILITY=12.0
   RUNTIME_MEMORY_CACHE_MODE=cold|warm
   RUNTIME_MEMORY_CACHE_KEY=NAME  # required for warm cache reuse
 EOF
