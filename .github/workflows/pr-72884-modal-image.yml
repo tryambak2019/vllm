@@ -1,6 +1,7 @@
 name: Build PR 72884 validation image
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - validation/pr-72884-cudagraph-exec-reuse
