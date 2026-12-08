@@ -1,0 +1,220 @@
+name: Build plan-buffer CUDA graph validation image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - draft/plan-buffer-cudagraph-modal-validation
+    paths:
+      - .github/workflows/plan-buffer-cudagraph-modal-image.yml
+      - docker/Dockerfile
+      - CMakeLists.txt
+      - cmake/**
+      - csrc/**
+      - pyproject.toml
+      - requirements/**
+      - rust/**
+      - setup.py
+      - tools/**
+      - vllm/**
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: plan-buffer-cudagraph-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-plan-buffer-cudagraph
+  # Latest nightly ancestor of this branch. There are no csrc/ or cmake/
+  # changes between this commit and the branch head.
+  PRECOMPILED_COMMIT: 899943466f2da961fc8b31da38a951547966b749
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify precompiled-extension boundary
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$PRECOMPILED_COMMIT" HEAD
+          if [[ -n "$(git diff --name-only "$PRECOMPILED_COMMIT"..HEAD -- csrc cmake)" ]]; then
+            echo "Native CUDA/C++ sources changed after $PRECOMPILED_COMMIT" >&2
+            git diff --name-only "$PRECOMPILED_COMMIT"..HEAD -- csrc cmake >&2
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Each completed target is a recovery checkpoint. Mutable stage tags and
+      # mode=max registry caches retain all intermediate BuildKit layers even
+      # though GitHub-hosted runners are ephemeral.
+      - name: Checkpoint dependency foundation
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-base
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Checkpoint current-main wheel
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Build and push runtime image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: vllm-openai
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:plan-buffer-dev
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            VLLM_BUILD_COMMIT=${{ github.sha }}
+            VLLM_BUILD_PIPELINE=github-actions
+            VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"${manifest}")"
+          if [[ -z "$runnable_digest" ]]; then
+            runnable_digest="$INDEX_DIGEST"
+          fi
+          [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify runtime payload without a GPU
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker run --rm --env GITHUB_SHA --entrypoint python3 \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
+          import json
+          import os
+
+          import torch
+          import vllm
+          from vllm.config.compilation import CompilationConfig
+
+          config = CompilationConfig(
+              decode_cudagraph_capture_request_sizes=[64]
+          )
+          assert config.decode_cudagraph_capture_request_sizes == [64]
+          assert os.environ["VLLM_BUILD_COMMIT"] == os.environ["GITHUB_SHA"]
+          print(json.dumps({
+              "build_commit": os.environ["VLLM_BUILD_COMMIT"],
+              "cuda": torch.version.cuda,
+              "torch": torch.__version__,
+              "vllm": vllm.__version__,
+          }, sort_keys=True))
+          ' > runtime-inventory.json
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg precompiled_commit "$PRECOMPILED_COMMIT" \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile runtime runtime-inventory.json \
+            '{
+              source_sha: $source_sha,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              precompiled_extension_commit: $precompiled_commit,
+              cuda_architecture: "8.9",
+              workflow_url: $workflow_url,
+              runtime: $runtime[0]
+            }' > image-provenance.json
+
+      - name: Upload image provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-buffer-image-${{ github.sha }}
+          path: |
+            image-provenance.json
+            runtime-inventory.json
+          if-no-files-found: error
+          retention-days: 30
