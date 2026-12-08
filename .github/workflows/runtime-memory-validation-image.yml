@@ -1,0 +1,159 @@
+name: Runtime memory validation image
+
+on:
+  push:
+    branches:
+      - runtime-memory-commitment-report
+    paths:
+      - .github/workflows/runtime-memory-validation-image.yml
+      - tools/runtime_memory_accounting/**
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Full 40-character audited baseline commit
+        required: true
+        type: string
+      cuda_arch_list:
+        description: CUDA architectures to compile
+        required: true
+        default: "8.9 12.0"
+        type: string
+      max_jobs:
+        description: Maximum parallel build jobs
+        required: true
+        default: "2"
+        type: string
+
+concurrency:
+  group: runtime-memory-validation-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out validation tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: harness
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve immutable image names
+        id: image
+        shell: bash
+        env:
+          CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list || '8.9 12.0' }}
+          MAX_JOBS: ${{ inputs.max_jobs || '2' }}
+          REQUESTED_SOURCE: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$MAX_JOBS" =~ ^([1-9]|1[0-6])$ ]]
+          [[ "$CUDA_ARCH_LIST" =~ ^[0-9]+(\.[0-9]+)?(\ [0-9]+(\.[0-9]+)?)*$ ]]
+          [[ ${#CUDA_ARCH_LIST} -le 64 ]]
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            [[ "$REQUESTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+            source_sha=$REQUESTED_SOURCE
+          else
+            git -C harness remote add vllm-upstream \
+              https://github.com/vllm-project/vllm.git
+            git -C harness fetch --no-tags vllm-upstream main
+            source_sha=$(git -C harness merge-base HEAD vllm-upstream/main)
+          fi
+          repository="ghcr.io/$owner/vllm-runtime-memory-validation"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+          echo "cuda_arch_list=$CUDA_ARCH_LIST" >> "$GITHUB_OUTPUT"
+          echo "max_jobs=$MAX_JOBS" >> "$GITHUB_OUTPUT"
+          echo "base_image=$repository:base-$source_sha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "image=$repository:$source_sha" >> "$GITHUB_OUTPUT"
+          echo "cache=$repository:buildcache-cu132-py314" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the baseline revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ steps.image.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Verify the baseline checkout
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.image.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ $(git -C source rev-parse HEAD) == "$SOURCE_SHA" ]]
+
+      - name: Reclaim hosted-runner build space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/share/boost /usr/share/dotnet
+          if [[ ${AGENT_TOOLSDIRECTORY:-} == /opt/hostedtoolcache ]]; then
+            sudo rm -rf /opt/hostedtoolcache
+          fi
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and cache the exact vLLM test image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/docker/Dockerfile
+          target: test
+          push: true
+          tags: ${{ steps.image.outputs.base_image }}
+          cache-from: type=registry,ref=${{ steps.image.outputs.cache }}
+          cache-to: type=registry,ref=${{ steps.image.outputs.cache }},mode=max
+          build-args: |
+            max_jobs=${{ steps.image.outputs.max_jobs }}
+            torch_cuda_arch_list=${{ steps.image.outputs.cuda_arch_list }}
+
+      - name: Add validation tools and immutable build identity
+        id: final
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: harness
+          file: harness/tools/runtime_memory_accounting/Dockerfile
+          push: true
+          tags: ${{ steps.image.outputs.image }}
+          build-args: |
+            BASE_IMAGE=${{ steps.image.outputs.base_image }}
+            VLLM_BUILD_COMMIT=${{ steps.image.outputs.source_sha }}
+            VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.image.outputs.source_sha }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+      - name: Publish the digest-pinned Modal reference
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          DIGEST: ${{ steps.final.outputs.digest }}
+          SOURCE_SHA: ${{ steps.image.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Runtime memory validation image"
+            echo
+            echo "- Commit: \`$SOURCE_SHA\`"
+            echo "- Modal image: \`${IMAGE%@*}@$DIGEST\`"
+            echo
+            echo "The package must be readable by Modal before allocating a GPU."
+          } >> "$GITHUB_STEP_SUMMARY"
