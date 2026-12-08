@@ -31,8 +31,9 @@ MODEL_MOUNT = Path("/models")
 MODEL_DIR = MODEL_MOUNT / "qwen2.5-3b-instruct"
 CACHE_MOUNT = Path("/compile-cache")
 RESULTS_MOUNT = Path("/results")
-CONCURRENCY_LEVELS = (1, 2, 4, 8, 16, 32, 64)
+CONCURRENCY_LEVELS = (1, 2, 4, 8, 16, 32, 63, 64)
 OUTPUT_TOKENS = 64
+MEASUREMENT_ROUNDS = 2
 
 REGISTRY_IMAGE = os.environ.get("VLLM_IMAGE", DEFAULT_IMAGE)
 image = modal.Image.from_registry(
@@ -168,8 +169,7 @@ class Server:
             "64",
             "--max-num-batched-tokens",
             "4096",
-            "--gpu-memory-utilization",
-            "0.88",
+            "--enable-prefix-caching",
             "--speculative-config",
             json.dumps(speculative, separators=(",", ":")),
             "--cudagraph-metrics",
@@ -197,7 +197,7 @@ class Server:
         self.wait_ready()
         return time.monotonic() - started
 
-    def wait_ready(self, timeout: float = 1200) -> None:
+    def wait_ready(self, timeout: float = 900) -> None:
         deadline = time.monotonic() + timeout
         last_error = ""
         while time.monotonic() < deadline:
@@ -218,11 +218,13 @@ class Server:
 
     def stop(self) -> None:
         if self.process is not None and self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGINT)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGINT)
             try:
                 self.process.wait(timeout=60)
             except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=20)
         if self.log_handle is not None and not self.log_handle.closed:
             self.log_handle.close()
@@ -249,12 +251,18 @@ def _completion(base_url: str, start: threading.Event) -> dict[str, Any]:
     start.wait()
     started = time.monotonic()
     status, payload = _request(
-        "POST", f"{base_url}/v1/completions", body=body, timeout=600
+        "POST", f"{base_url}/v1/completions", body=body, timeout=180
     )
     latency = time.monotonic() - started
     if status != 200:
         raise RuntimeError(f"completion failed ({status}): {payload.decode()}")
     response = json.loads(payload)
+    if response["usage"]["completion_tokens"] != OUTPUT_TOKENS:
+        raise RuntimeError(
+            "completion returned "
+            f"{response['usage']['completion_tokens']} tokens, expected "
+            f"{OUTPUT_TOKENS}"
+        )
     text = response["choices"][0]["text"]
     return {
         "latency_seconds": latency,
@@ -263,7 +271,7 @@ def _completion(base_url: str, start: threading.Event) -> dict[str, Any]:
     }
 
 
-def _run_level(server: Server, concurrency: int) -> dict[str, Any]:
+def _run_level_once(server: Server, concurrency: int) -> dict[str, Any]:
     start = threading.Event()
     wall_started = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -292,6 +300,30 @@ def _run_level(server: Server, concurrency: int) -> dict[str, Any]:
     }
 
 
+def _run_level(
+    server: Server, concurrency: int, rounds: int = MEASUREMENT_ROUNDS
+) -> dict[str, Any]:
+    results = [_run_level_once(server, concurrency) for _ in range(rounds)]
+    hashes = sorted(
+        {output_hash for result in results for output_hash in result["output_sha256"]}
+    )
+    return {
+        "concurrency": concurrency,
+        "rounds": results,
+        "completion_tokens": sum(result["completion_tokens"] for result in results),
+        "median_output_tokens_per_second": statistics.median(
+            result["output_tokens_per_second"] for result in results
+        ),
+        "latency_seconds": {
+            "median_of_round_p50": statistics.median(
+                result["latency_seconds"]["p50"] for result in results
+            ),
+            "max_observed": max(result["latency_seconds"]["max"] for result in results),
+        },
+        "output_sha256": hashes,
+    }
+
+
 def _graph_log_excerpt(path: Path) -> list[str]:
     lines = path.read_text(errors="replace").splitlines()
     keep = (
@@ -300,9 +332,41 @@ def _graph_log_excerpt(path: Path) -> list[str]:
         "Unpadded Tokens",
         "Capture sizes:",
         "Runtime Mode",
+        "Available KV cache memory:",
+        "CUDA graph pool memory:",
+        "Graph capturing finished",
         " | ",
     )
     return [line for line in lines if any(marker in line for marker in keep)][-200:]
+
+
+def _spec_decode_metrics(base_url: str) -> dict[str, int]:
+    status, payload = _request("GET", f"{base_url}/metrics")
+    if status != 200:
+        raise RuntimeError(f"metrics request failed ({status})")
+    counters = {
+        "drafts": 0,
+        "draft_tokens": 0,
+        "accepted_tokens": 0,
+        "verified_tokens": 0,
+    }
+    metric_names = {
+        "vllm:spec_decode_num_drafts_total": "drafts",
+        "vllm:spec_decode_num_draft_tokens_total": "draft_tokens",
+        "vllm:spec_decode_num_accepted_tokens_total": "accepted_tokens",
+        "vllm:spec_decode_num_verified_tokens_total": "verified_tokens",
+    }
+    for raw_line in payload.decode().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        name = parts[0].split("{", 1)[0]
+        if counter := metric_names.get(name):
+            counters[counter] += int(float(parts[1]))
+    if counters["drafts"] <= 0 or counters["draft_tokens"] <= 0:
+        raise RuntimeError("speculative decoding produced no draft work")
+    return counters
 
 
 def _run_variant(variant: str, run_dir: Path) -> dict[str, Any]:
@@ -317,9 +381,10 @@ def _run_variant(variant: str, run_dir: Path) -> dict[str, Any]:
 
     sampler = threading.Thread(target=sample_memory, daemon=True)
     sampler.start()
+    started = time.monotonic()
     try:
         startup_seconds = server.start()
-        warmup = _run_level(server, 2)
+        warmup = _run_level(server, 2, rounds=1)
         levels = [_run_level(server, level) for level in CONCURRENCY_LEVELS]
         time.sleep(2)
         return {
@@ -328,7 +393,9 @@ def _run_variant(variant: str, run_dir: Path) -> dict[str, Any]:
             "startup_seconds": startup_seconds,
             "warmup": warmup,
             "levels": levels,
+            "spec_decode_metrics": _spec_decode_metrics(server.base_url),
             "peak_gpu_process_memory_mib": max(memory_samples, default=None),
+            "elapsed_seconds": time.monotonic() - started,
         }
     finally:
         stop_sampler.set()
@@ -343,7 +410,7 @@ def _run_variant(variant: str, run_dir: Path) -> dict[str, Any]:
         CACHE_MOUNT: cache_volume,
         RESULTS_MOUNT: results_volume,
     },
-    timeout=3 * 60 * 60,
+    timeout=45 * 60,
     max_containers=1,
     min_containers=0,
     buffer_containers=0,
@@ -356,6 +423,16 @@ def validate(order: str = "default,maxpad") -> dict[str, Any]:
         raise ValueError("order must contain default,maxpad exactly once")
     if not MODEL_DIR.exists():
         raise RuntimeError("model is not staged; run the stage entrypoint first")
+    marker = MODEL_DIR / ".plan-buffer-model.json"
+    expected_model = {"model": MODEL_ID, "revision": MODEL_REVISION}
+    if not marker.exists() or json.loads(marker.read_text()) != expected_model:
+        raise RuntimeError("the staged model marker is absent or does not match")
+
+    gpu_rows = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True
+    ).splitlines()
+    if len(gpu_rows) != 1 or gpu_rows[0].strip() != "NVIDIA L4":
+        raise RuntimeError(f"expected exactly one NVIDIA L4, received: {gpu_rows}")
 
     run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
     run_dir = RESULTS_MOUNT / run_id
@@ -370,6 +447,8 @@ def validate(order: str = "default,maxpad") -> dict[str, Any]:
         "order": variants,
         "concurrency_levels": CONCURRENCY_LEVELS,
         "output_tokens": OUTPUT_TOKENS,
+        "measurement_rounds": MEASUREMENT_ROUNDS,
+        "runtime_build_commit": os.environ.get("VLLM_BUILD_COMMIT"),
         "gpu": subprocess.check_output(
             [
                 "nvidia-smi",
@@ -409,12 +488,12 @@ def validate(order: str = "default,maxpad") -> dict[str, Any]:
                 {
                     "concurrency": default["concurrency"],
                     "throughput_ratio_maxpad_over_default": (
-                        maxpad["output_tokens_per_second"]
-                        / default["output_tokens_per_second"]
+                        maxpad["median_output_tokens_per_second"]
+                        / default["median_output_tokens_per_second"]
                     ),
                     "p50_latency_ratio_maxpad_over_default": (
-                        maxpad["latency_seconds"]["p50"]
-                        / default["latency_seconds"]["p50"]
+                        maxpad["latency_seconds"]["median_of_round_p50"]
+                        / default["latency_seconds"]["median_of_round_p50"]
                     ),
                 }
             )
@@ -448,10 +527,20 @@ def validate(order: str = "default,maxpad") -> dict[str, Any]:
 
 @app.local_entrypoint()
 def stage() -> None:
+    if "@sha256:" not in REGISTRY_IMAGE:
+        raise RuntimeError("VLLM_IMAGE must be pinned by digest")
     print(json.dumps(stage_model.remote(), indent=2))
 
 
 @app.local_entrypoint()
 def main(gpu: str = "L4", order: str = "default,maxpad") -> None:
+    if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
+        raise RuntimeError(
+            "GPU allocation is locked; explicit user approval is required"
+        )
+    if gpu != "L4":
+        raise ValueError("this cost-bounded harness permits only one L4")
+    if "@sha256:" not in REGISTRY_IMAGE:
+        raise RuntimeError("VLLM_IMAGE must be pinned by digest")
     result = validate.with_options(gpu=gpu).remote(order)
     print(json.dumps(result, indent=2))

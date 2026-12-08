@@ -176,6 +176,7 @@ jobs:
           )
           assert config.decode_cudagraph_capture_request_sizes == [64]
           assert os.environ["VLLM_BUILD_COMMIT"] == os.environ["GITHUB_SHA"]
+          assert os.environ["TORCH_CUDA_ARCH_LIST"] == "8.9"
           print(json.dumps({
               "build_commit": os.environ["VLLM_BUILD_COMMIT"],
               "cuda": torch.version.cuda,
@@ -183,6 +184,17 @@ jobs:
               "vllm": vllm.__version__,
           }, sort_keys=True))
           ' > runtime-inventory.json
+          docker run --rm --entrypoint vllm \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" serve --help=all \
+            > serve-help.txt
+          for flag in \
+            --compilation-config \
+            --cudagraph-metrics \
+            decode-cudagraph-capture-request-sizes \
+            --enable-prefix-caching \
+            --speculative-config; do
+            grep -F -- "$flag" serve-help.txt >/dev/null
+          done
 
       - name: Record immutable provenance
         env:
