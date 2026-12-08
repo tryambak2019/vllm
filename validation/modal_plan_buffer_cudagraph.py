@@ -39,6 +39,7 @@ VARIANT_CAPTURE_SIZES: dict[str, list[int] | None] = {
     "default": None,
     "buffered": [1, 8, 16, 32, 64],
 }
+TRACE_REQUEST_COUNTS = (1, 2, 4, 8, 16, 32, 64)
 
 REGISTRY_IMAGE = os.environ.get("VLLM_IMAGE", DEFAULT_IMAGE)
 image = modal.Image.from_registry(
@@ -627,6 +628,140 @@ def validate(order: str = "default,buffered") -> dict[str, Any]:
         results_volume.commit()
 
 
+@app.function(
+    image=image,
+    volumes={
+        MODEL_MOUNT: model_volume,
+        CACHE_MOUNT: cache_volume,
+        RESULTS_MOUNT: results_volume,
+    },
+    timeout=45 * 60,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+)
+def profile_forward() -> dict[str, Any]:
+    """Profile exact speculative target-forward shapes on one L4."""
+    if not MODEL_DIR.exists():
+        raise RuntimeError("model is not staged; run the stage entrypoint first")
+
+    gpu = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,uuid,compute_cap,memory.total,driver_version",
+            "--format=csv,noheader",
+        ],
+        text=True,
+    ).strip()
+    if len(gpu.splitlines()) != 1 or not gpu.startswith("NVIDIA L4,"):
+        raise RuntimeError(f"expected exactly one NVIDIA L4, received: {gpu}")
+
+    run_id = (
+        "forward-trace-"
+        + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    run_dir = RESULTS_MOUNT / run_id
+    profile_dir = run_dir / "profiles"
+    output_path = run_dir / "forward.json"
+    log_path = run_dir / "forward.log"
+    manifest_path = run_dir / "manifest.json"
+    run_dir.mkdir(parents=True)
+
+    speculative = {
+        "method": "ngram",
+        "num_speculative_tokens": 7,
+        "prompt_lookup_min": 1,
+        "prompt_lookup_max": 7,
+    }
+    command = [
+        "vllm",
+        "bench",
+        "forward",
+        "--model",
+        str(MODEL_DIR),
+        "--revision",
+        MODEL_REVISION,
+        "--dtype",
+        "bfloat16",
+        "--load-format",
+        "auto",
+        "--generation-config",
+        "vllm",
+        "--max-model-len",
+        "4096",
+        "--max-num-seqs",
+        "64",
+        "--max-num-batched-tokens",
+        "4096",
+        "--speculative-config",
+        json.dumps(speculative, separators=(",", ":")),
+        "--exclude-drafter",
+        "--exclude-sampler",
+        "--kv-len-jitter",
+        "0",
+        "--iters",
+        "20",
+        "--samples",
+        "5",
+        "--profile-dir",
+        str(profile_dir),
+        "--output-json",
+        str(output_path),
+    ]
+    for count in TRACE_REQUEST_COUNTS:
+        shape = f"{count}*8@520:7" if count > 1 else "8@520:7"
+        command.extend(["--case", f"requests-{count}={shape}"])
+
+    manifest: dict[str, Any] = {
+        "run_id": run_id,
+        "image": os.environ.get("VLLM_IMAGE", DEFAULT_IMAGE),
+        "runtime_build_commit": os.environ.get("VLLM_BUILD_COMMIT"),
+        "model": MODEL_ID,
+        "model_revision": MODEL_REVISION,
+        "gpu": gpu,
+        "request_counts": TRACE_REQUEST_COUNTS,
+        "query_length": 8,
+        "kv_length": 520,
+        "draft_tokens": 7,
+        "command": command,
+        "result": "running",
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    started = time.monotonic()
+    try:
+        with log_path.open("w") as log:
+            subprocess.run(
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            )
+        manifest.update(
+            result="completed",
+            elapsed_seconds=time.monotonic() - started,
+            output_json=str(output_path),
+            profile_dir=str(profile_dir),
+        )
+        return manifest
+    except BaseException as error:
+        manifest.update(
+            result="failed",
+            elapsed_seconds=time.monotonic() - started,
+            error=f"{type(error).__name__}: {error}",
+            traceback=traceback.format_exc(),
+        )
+        raise
+    finally:
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        with contextlib.suppress(Exception):
+            cache_volume.commit()
+        results_volume.commit()
+
+
 @app.local_entrypoint()
 def stage() -> None:
     if "@sha256:" not in REGISTRY_IMAGE:
@@ -645,4 +780,18 @@ def main(gpu: str = "L4", order: str = "default,buffered") -> None:
     if "@sha256:" not in REGISTRY_IMAGE:
         raise RuntimeError("VLLM_IMAGE must be pinned by digest")
     result = validate.with_options(gpu=gpu).remote(order)
+    print(json.dumps(result, indent=2))
+
+
+@app.local_entrypoint()
+def trace(gpu: str = "L4") -> None:
+    if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
+        raise RuntimeError(
+            "GPU allocation is locked; explicit user approval is required"
+        )
+    if gpu != "L4":
+        raise ValueError("this cost-bounded harness permits only one L4")
+    if "@sha256:" not in REGISTRY_IMAGE:
+        raise RuntimeError("VLLM_IMAGE must be pinned by digest")
+    result = profile_forward.with_options(gpu=gpu).remote()
     print(json.dumps(result, indent=2))
