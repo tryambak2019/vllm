@@ -42,6 +42,8 @@ image = modal.Image.from_registry(
         "ENTRYPOINT []",
         "CMD []",
     ],
+    add_python="3.14",
+    platform="linux/amd64",
 ).env(
     {
         "VLLM_IMAGE": REGISTRY_IMAGE,
@@ -93,18 +95,27 @@ def _request(
 )
 def stage_model() -> dict[str, Any]:
     """Download the pinned model without allocating a GPU."""
-    from vllm.transformers_utils.repo_utils import hf_api
-
     marker = MODEL_DIR / ".plan-buffer-model.json"
     expected = {"model": MODEL_ID, "revision": MODEL_REVISION}
     if marker.exists() and json.loads(marker.read_text()) == expected:
         return {**expected, "path": str(MODEL_DIR), "cached": True}
 
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    hf_api().snapshot_download(
-        repo_id=MODEL_ID,
-        revision=MODEL_REVISION,
-        local_dir=MODEL_DIR,
+    download_code = (
+        "from vllm.transformers_utils.repo_utils import hf_api; "
+        "import sys; hf_api().snapshot_download(repo_id=sys.argv[1], "
+        "revision=sys.argv[2], local_dir=sys.argv[3])"
+    )
+    subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-c",
+            download_code,
+            MODEL_ID,
+            MODEL_REVISION,
+            str(MODEL_DIR),
+        ],
+        check=True,
     )
     marker.write_text(json.dumps(expected, indent=2) + "\n")
     model_volume.commit()
