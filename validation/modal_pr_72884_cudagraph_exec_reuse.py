@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 import modal
-import regex as re
 
 APP_NAME = "vllm-pr-72884-cudagraph-exec-reuse"
 EXPECTED_SOURCE_SHA = os.environ.get(
@@ -56,7 +55,12 @@ SMOKE_MODES = ("FULL", "FULL_AND_PIECEWISE")
 ABBA = ("baseline", "candidate", "candidate", "baseline")
 VARIANT_REUSE = {"baseline": False, "candidate": True}
 
-if not re.fullmatch(r"[0-9a-f]{40}", EXPECTED_SOURCE_SHA):
+
+def _is_lower_hex(value: str, length: int) -> bool:
+    return len(value) == length and all(char in "0123456789abcdef" for char in value)
+
+
+if not _is_lower_hex(EXPECTED_SOURCE_SHA, 40):
     raise ValueError("VLLM_EXPECTED_SOURCE_SHA must be an exact commit")
 
 image = (
@@ -132,16 +136,17 @@ def _assert_exact_build() -> dict[str, str]:
 
 
 def _assert_harness_provenance() -> None:
-    if not re.fullmatch(r"[0-9a-f]{40}", HARNESS_SHA):
+    if not _is_lower_hex(HARNESS_SHA, 40):
         raise RuntimeError("VLLM_VALIDATION_HARNESS_SHA must be an exact commit")
-    if not re.fullmatch(r"[0-9a-f]{64}", MODAL_APP_SHA256):
+    if not _is_lower_hex(MODAL_APP_SHA256, 64):
         raise RuntimeError("VLLM_MODAL_APP_SHA256 must be an exact SHA-256")
     if MODAL_APP_SHA256 != APP_SCRIPT_SHA256:
         raise RuntimeError("submitted Modal app does not match VLLM_MODAL_APP_SHA256")
 
 
 def _assert_image_pin() -> None:
-    if not re.search(r"@sha256:[0-9a-f]{64}$", REGISTRY_IMAGE):
+    image, separator, digest = REGISTRY_IMAGE.rpartition("@sha256:")
+    if not image or not separator or not _is_lower_hex(digest, 64):
         raise RuntimeError("VLLM_IMAGE must be pinned by a complete SHA-256 digest")
 
 
@@ -344,20 +349,19 @@ class Server:
             "CUDA graph pool memory",
             "Graph capturing finished",
         )
-        row_pattern = re.compile(
-            r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*"
-            r"(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|"
-        )
         aggregated: dict[tuple[int, int, int, str], int] = {}
         for line in lines:
-            if match := row_pattern.search(line):
-                key = (
-                    int(match[1]),
-                    int(match[2]),
-                    int(match[3]),
-                    match[4],
-                )
-                aggregated[key] = aggregated.get(key, 0) + int(match[5])
+            if "|" not in line:
+                continue
+            cells = [cell.strip() for cell in line[line.index("|") :].split("|")[1:-1]]
+            if len(cells) != 5 or cells[3] not in {"FULL", "PIECEWISE", "NONE"}:
+                continue
+            try:
+                key = (int(cells[0]), int(cells[1]), int(cells[2]), cells[3])
+                count = int(cells[4])
+            except ValueError:
+                continue
+            aggregated[key] = aggregated.get(key, 0) + count
         if not aggregated:
             raise RuntimeError(f"{self.name} did not report CUDA graph metric rows")
         rows = [
