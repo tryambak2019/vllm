@@ -74,6 +74,8 @@ image = (
         {
             "VLLM_IMAGE": REGISTRY_IMAGE,
             "VLLM_EXPECTED_SOURCE_SHA": EXPECTED_SOURCE_SHA,
+            "VLLM_VALIDATION_HARNESS_SHA": HARNESS_SHA,
+            "VLLM_MODAL_APP_SHA256": MODAL_APP_SHA256,
             "VLLM_CACHE_ROOT": str(
                 CACHE_MOUNT / "l4" / EXPECTED_SOURCE_SHA / MODEL_REVISION
             ),
