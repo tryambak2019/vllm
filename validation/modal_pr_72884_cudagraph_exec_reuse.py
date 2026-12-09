@@ -52,6 +52,7 @@ image = (
     modal.Image.from_registry(
         REGISTRY_IMAGE,
         setup_dockerfile_commands=["ENTRYPOINT []", "CMD []"],
+        add_python="3.14",
         platform="linux/amd64",
     )
     .env(
