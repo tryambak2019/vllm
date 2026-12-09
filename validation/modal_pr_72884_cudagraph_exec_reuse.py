@@ -12,6 +12,7 @@ import os
 import signal
 import statistics
 import subprocess
+import threading
 import time
 import traceback
 import urllib.error
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import modal
+import regex as re
 
 APP_NAME = "vllm-pr-72884-cudagraph-exec-reuse"
 EXPECTED_SOURCE_SHA = os.environ.get(
@@ -32,21 +34,30 @@ REGISTRY_IMAGE = os.environ.get(
 )
 MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
 MODEL_REVISION = "aa8e72537993ba99e69dfaafa59ed015b17504d1"
+HARNESS_SHA = os.environ.get("VLLM_VALIDATION_HARNESS_SHA", "unrecorded")
+MODAL_APP_SHA256 = os.environ.get("VLLM_MODAL_APP_SHA256", "unrecorded")
 MODEL_MOUNT = Path("/models")
 MODEL_DIR = MODEL_MOUNT / "qwen2.5-3b-instruct"
 CACHE_MOUNT = Path("/compile-cache")
 RESULTS_MOUNT = Path("/results")
-GPU_RATE_USD_PER_SECOND = 0.000222
+GPU_RATE_USD_PER_SECOND = 0.000206
+CPU_RATE_USD_PER_CORE_SECOND = 0.0000131
+MEMORY_RATE_USD_PER_GIB_SECOND = 0.00000222
+HOST_CPUS = 4.0
+HOST_MEMORY_MIB = 32 * 1024
 GPU_SCRIPT = Path(__file__).with_name("cudagraph_exec_reuse_gpu.py")
+APP_SCRIPT_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 CAPTURE_REQUEST_SIZES = [1, 2, 4, 8, 16, 32, 64]
 PREFILL_CAPTURE_TOKEN_SIZES = [8, 16, 32, 64, 128, 256]
+NUM_SPECULATIVE_TOKENS = 7
+DECODE_QUERY_TOKENS = 1 + NUM_SPECULATIVE_TOKENS
 PRIMARY_MODE = "FULL_DECODE_ONLY"
 SMOKE_MODES = ("FULL", "FULL_AND_PIECEWISE")
 ABBA = ("baseline", "candidate", "candidate", "baseline")
 VARIANT_REUSE = {"baseline": False, "candidate": True}
 
-if len(EXPECTED_SOURCE_SHA) != 40:
-    raise ValueError("VLLM_EXPECTED_SOURCE_SHA must be a 40-character commit")
+if not re.fullmatch(r"[0-9a-f]{40}", EXPECTED_SOURCE_SHA):
+    raise ValueError("VLLM_EXPECTED_SOURCE_SHA must be an exact commit")
 
 image = (
     modal.Image.from_registry(
@@ -59,7 +70,9 @@ image = (
         {
             "VLLM_IMAGE": REGISTRY_IMAGE,
             "VLLM_EXPECTED_SOURCE_SHA": EXPECTED_SOURCE_SHA,
-            "VLLM_CACHE_ROOT": str(CACHE_MOUNT / "l4"),
+            "VLLM_CACHE_ROOT": str(
+                CACHE_MOUNT / "l4" / EXPECTED_SOURCE_SHA / MODEL_REVISION
+            ),
         }
     )
     .add_local_file(str(GPU_SCRIPT), "/opt/vllm-validation/pool_gpu.py")
@@ -118,6 +131,20 @@ def _assert_exact_build() -> dict[str, str]:
     return result
 
 
+def _assert_harness_provenance() -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", HARNESS_SHA):
+        raise RuntimeError("VLLM_VALIDATION_HARNESS_SHA must be an exact commit")
+    if not re.fullmatch(r"[0-9a-f]{64}", MODAL_APP_SHA256):
+        raise RuntimeError("VLLM_MODAL_APP_SHA256 must be an exact SHA-256")
+    if MODAL_APP_SHA256 != APP_SCRIPT_SHA256:
+        raise RuntimeError("submitted Modal app does not match VLLM_MODAL_APP_SHA256")
+
+
+def _assert_image_pin() -> None:
+    if not re.search(r"@sha256:[0-9a-f]{64}$", REGISTRY_IMAGE):
+        raise RuntimeError("VLLM_IMAGE must be pinned by a complete SHA-256 digest")
+
+
 @app.function(
     image=image,
     timeout=5 * 60,
@@ -128,10 +155,13 @@ def _assert_exact_build() -> dict[str, str]:
 )
 def preflight_image() -> dict[str, Any]:
     """Verify the immutable image and required PR APIs without a GPU."""
+    _assert_harness_provenance()
     return {
         "runtime": _assert_exact_build(),
         "image": REGISTRY_IMAGE,
         "expected_source_sha": EXPECTED_SOURCE_SHA,
+        "harness_sha": HARNESS_SHA,
+        "modal_app_sha256": MODAL_APP_SHA256,
         "gpu_script_sha256": hashlib.sha256(
             Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
         ).hexdigest(),
@@ -192,7 +222,7 @@ class Server:
         }
         speculative = {
             "method": "ngram",
-            "num_speculative_tokens": 7,
+            "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
             "prompt_lookup_min": 1,
             "prompt_lookup_max": 7,
         }
@@ -243,6 +273,8 @@ class Server:
                 "VLLM_LOG_STATS_INTERVAL": "2",
                 "VLLM_SERVER_DEV_MODE": "1",
                 "VLLM_USE_FLASHINFER_SAMPLER": "0",
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
             },
             stdout=self.log_handle,
             stderr=subprocess.STDOUT,
@@ -288,15 +320,17 @@ class Server:
             self.log_path.read_text(errors="replace").splitlines()[-lines:]
         )
 
-    def graph_evidence(self) -> list[str]:
-        expected = f"- Mode: CUDAGraphMode.{self.mode}"
+    def graph_evidence(self) -> dict[str, Any]:
+        expected = f"- Mode: {self.mode}"
         deadline = time.monotonic() + 5
         lines = []
         while time.monotonic() < deadline:
             if self.log_handle is not None and not self.log_handle.closed:
                 self.log_handle.flush()
             lines = self.log_path.read_text(errors="replace").splitlines()
-            if any(expected in line for line in lines):
+            if any(expected in line for line in lines) and any(
+                "Runtime Mode" in line for line in lines
+            ):
                 break
             time.sleep(0.2)
         else:
@@ -305,13 +339,43 @@ class Server:
             "CUDAGraph Config Settings",
             "CUDAGraph Stats",
             "- Mode:",
+            "- Capture sizes:",
             "Runtime Mode",
             "CUDA graph pool memory",
             "Graph capturing finished",
         )
-        return [line for line in lines if any(marker in line for marker in markers)][
-            -200:
+        row_pattern = re.compile(
+            r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*"
+            r"(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|"
+        )
+        aggregated: dict[tuple[int, int, int, str], int] = {}
+        for line in lines:
+            if match := row_pattern.search(line):
+                key = (
+                    int(match[1]),
+                    int(match[2]),
+                    int(match[3]),
+                    match[4],
+                )
+                aggregated[key] = aggregated.get(key, 0) + int(match[5])
+        if not aggregated:
+            raise RuntimeError(f"{self.name} did not report CUDA graph metric rows")
+        rows = [
+            {
+                "unpadded_tokens": key[0],
+                "padded_tokens": key[1],
+                "num_paddings": key[2],
+                "runtime_mode": key[3],
+                "count": count,
+            }
+            for key, count in sorted(aggregated.items())
         ]
+        return {
+            "settings": [
+                line for line in lines if any(marker in line for marker in markers)
+            ][-200:],
+            "rows": rows,
+        }
 
 
 def _one_completion(base_url: str, request_id: int) -> tuple[int, list[int]]:
@@ -347,10 +411,16 @@ def _correctness_sequence(base_url: str, *, smoke: bool = False) -> dict[str, An
     for width in waves:
         ids = list(range(next_id, next_id + width))
         next_id += width
+        barrier = threading.Barrier(width)
+
+        def run(
+            request_id: int, wave_barrier: threading.Barrier = barrier
+        ) -> tuple[int, list[int]]:
+            wave_barrier.wait(timeout=30)
+            return _one_completion(base_url, request_id)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=width) as executor:
-            for request_id, tokens in executor.map(
-                lambda item: _one_completion(base_url, item), ids
-            ):
+            for request_id, tokens in executor.map(run, ids):
                 outputs[request_id] = tokens
     serialized = json.dumps(outputs, sort_keys=True, separators=(",", ":")).encode()
     return {
@@ -359,6 +429,68 @@ def _correctness_sequence(base_url: str, *, smoke: bool = False) -> dict[str, An
         "outputs": outputs,
         "sha256": hashlib.sha256(serialized).hexdigest(),
     }
+
+
+def _exact_prefill_sequence(base_url: str) -> dict[str, Any]:
+    outputs: dict[int, list[int]] = {}
+    for size in PREFILL_CAPTURE_TOKEN_SIZES:
+        prompt = [100 + (index % 997) for index in range(size)]
+        body = {
+            "model": MODEL_ID,
+            "prompt": prompt,
+            "max_tokens": 1,
+            "temperature": 0,
+            "seed": 17,
+            "ignore_eos": True,
+            "return_token_ids": True,
+            "cache_salt": hashlib.sha256(f"pr-72884-{size}".encode()).hexdigest(),
+        }
+        status, payload = _request(
+            "POST", f"{base_url}/v1/completions", body=body, timeout=120
+        )
+        if status != 200:
+            raise RuntimeError(
+                f"exact prefill {size} failed ({status}): {payload.decode()}"
+            )
+        response = json.loads(payload)
+        prompt_tokens = response.get("usage", {}).get("prompt_tokens")
+        tokens = response["choices"][0].get("token_ids")
+        if prompt_tokens != size or not isinstance(tokens, list) or len(tokens) != 1:
+            raise RuntimeError(
+                f"exact prefill {size} returned prompt_tokens={prompt_tokens}, "
+                f"token_ids={tokens!r}"
+            )
+        outputs[size] = tokens
+    serialized = json.dumps(outputs, sort_keys=True, separators=(",", ":")).encode()
+    return {
+        "token_sizes": PREFILL_CAPTURE_TOKEN_SIZES,
+        "outputs": outputs,
+        "sha256": hashlib.sha256(serialized).hexdigest(),
+    }
+
+
+def _assert_graph_coverage(
+    mode: str,
+    graph_evidence: dict[str, Any],
+    decode_request_sizes: list[int],
+) -> None:
+    rows = graph_evidence["rows"]
+    full_sizes = {row["padded_tokens"] for row in rows if row["runtime_mode"] == "FULL"}
+    expected_decode = {size * DECODE_QUERY_TOKENS for size in decode_request_sizes}
+    if missing := expected_decode - full_sizes:
+        raise RuntimeError(
+            f"decode CUDA graph shapes were not observed: {sorted(missing)}"
+        )
+    if mode == "FULL_DECODE_ONLY":
+        return
+    prefill_mode = "FULL" if mode == "FULL" else "PIECEWISE"
+    observed_prefill = {
+        row["padded_tokens"] for row in rows if row["runtime_mode"] == prefill_mode
+    }
+    if missing := set(PREFILL_CAPTURE_TOKEN_SIZES) - observed_prefill:
+        raise RuntimeError(
+            f"{prefill_mode} prefill shapes were not observed: {sorted(missing)}"
+        )
 
 
 def _spec_metrics(base_url: str) -> dict[str, int]:
@@ -526,6 +658,7 @@ def _run_server_case(
     run_dir: Path,
     *,
     benchmark: bool,
+    verify_graphs: bool = True,
 ) -> dict[str, Any]:
     server = Server(name, mode, VARIANT_REUSE[variant], run_dir)
     try:
@@ -535,6 +668,7 @@ def _run_server_case(
             memory.append(_process_memory_mib())
             time.sleep(0.2)
         correctness = _correctness_sequence(server.base_url, smoke=not benchmark)
+        exact_prefill = _exact_prefill_sequence(server.base_url)
         bench = _bench(server, run_dir) if benchmark else None
         lifecycle = None
         if name == "1-candidate":
@@ -544,6 +678,10 @@ def _run_server_case(
             ).hexdigest()
             lifecycle = _sleep_wake(server.base_url, subset_hash)
         spec_metrics = _spec_metrics(server.base_url)
+        graph_evidence = server.graph_evidence()
+        if verify_graphs:
+            decode_sizes = CAPTURE_REQUEST_SIZES if benchmark else [1, 4]
+            _assert_graph_coverage(mode, graph_evidence, decode_sizes)
         return {
             "name": name,
             "variant": variant,
@@ -553,10 +691,11 @@ def _run_server_case(
             "startup_seconds": startup,
             "steady_process_memory_mib": statistics.median(memory),
             "correctness": correctness,
+            "exact_prefill": exact_prefill,
             "sleep_wake": lifecycle,
             "benchmark": bench,
             "spec_decode_metrics": spec_metrics,
-            "cudagraph_log_excerpt": server.graph_evidence(),
+            "cudagraph_evidence": graph_evidence,
         }
     finally:
         server.stop()
@@ -581,7 +720,9 @@ def _run_gpu_script(arguments: list[str], log: Any) -> dict[str, Any]:
         CACHE_MOUNT: cache_volume,
         RESULTS_MOUNT: results_volume,
     },
-    timeout=20 * 60,
+    timeout=30 * 60,
+    cpu=HOST_CPUS,
+    memory=HOST_MEMORY_MIB,
     max_containers=1,
     min_containers=0,
     buffer_containers=0,
@@ -589,21 +730,37 @@ def _run_gpu_script(arguments: list[str], log: Any) -> dict[str, Any]:
 )
 def validate() -> dict[str, Any]:
     """Run component, memory, mode and serving validation on one GPU."""
+    _assert_harness_provenance()
     runtime = _assert_exact_build()
     marker = MODEL_DIR / ".pr-72884-model.json"
     expected_model = {"model": MODEL_ID, "revision": MODEL_REVISION}
     if not marker.exists() or json.loads(marker.read_text()) != expected_model:
         raise RuntimeError("the exact model revision is not staged")
-    gpu = subprocess.check_output(
+    gpu_row = subprocess.check_output(
         [
             "nvidia-smi",
-            "--query-gpu=name,uuid,compute_cap,memory.total,driver_version",
-            "--format=csv,noheader",
+            "--query-gpu=name,compute_cap,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
         ],
         text=True,
     ).strip()
-    if len(gpu.splitlines()) != 1 or not gpu.startswith("NVIDIA L4,"):
-        raise RuntimeError(f"expected exactly one NVIDIA L4, received: {gpu}")
+    rows = gpu_row.splitlines()
+    fields = [field.strip() for field in rows[0].split(",")] if len(rows) == 1 else []
+    if len(fields) != 4:
+        raise RuntimeError(f"expected exactly one parseable GPU, received: {gpu_row}")
+    name, compute_capability, memory_mib_text, driver_version = fields
+    memory_mib = int(memory_mib_text)
+    if name != "NVIDIA L4" or compute_capability != "8.9" or memory_mib < 22_000:
+        raise RuntimeError(
+            "expected one NVIDIA L4 with SM 8.9 and at least 22000 MiB, "
+            f"received: {gpu_row}"
+        )
+    hardware = {
+        "name": name,
+        "compute_capability": compute_capability,
+        "memory_mib": memory_mib,
+        "driver_version": driver_version,
+    }
 
     run_id = "pr-72884-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run_id += "-" + uuid.uuid4().hex[:8]
@@ -617,8 +774,10 @@ def validate() -> dict[str, Any]:
         "run_id": run_id,
         "image": REGISTRY_IMAGE,
         "expected_source_sha": EXPECTED_SOURCE_SHA,
+        "harness_sha": HARNESS_SHA,
+        "modal_app_sha256": MODAL_APP_SHA256,
         "runtime": runtime,
-        "gpu": gpu,
+        "hardware": hardware,
         "model": expected_model,
         "gpu_script_sha256": hashlib.sha256(
             Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
@@ -627,9 +786,26 @@ def validate() -> dict[str, Any]:
         "prefill_capture_token_sizes": PREFILL_CAPTURE_TOKEN_SIZES,
         "primary_mode": PRIMARY_MODE,
         "abba": ABBA,
+        "host_resources": {
+            "physical_cpu_cores": HOST_CPUS,
+            "memory_mib": HOST_MEMORY_MIB,
+        },
+        "acceptance_criteria": {
+            "exact_output_match": True,
+            "exact_prefill_output_match": True,
+            "all_configured_graph_shapes_observed": True,
+            "completed_benchmark_requests_per_run": 96,
+            "failed_benchmark_requests_per_run": 0,
+            "performance_interpretation": "directional; two samples per variant",
+        },
         "server_runs": [],
     }
-    evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+
+    def checkpoint() -> None:
+        evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        results_volume.commit()
+
+    checkpoint()
     try:
         with log_path.open("w") as log:
             evidence["pool"] = _run_gpu_script(
@@ -652,6 +828,18 @@ def validate() -> dict[str, Any]:
                     )
                 )
             evidence["component_memory"] = memory
+        checkpoint()
+
+        evidence["cache_prewarm"] = _run_server_case(
+            "cache-prewarm",
+            "baseline",
+            PRIMARY_MODE,
+            run_dir,
+            benchmark=False,
+            verify_graphs=False,
+        )
+        cache_volume.commit()
+        checkpoint()
 
         for index, variant in enumerate(ABBA):
             result = _run_server_case(
@@ -662,21 +850,20 @@ def validate() -> dict[str, Any]:
                 benchmark=True,
             )
             evidence["server_runs"].append(result)
-            evidence_path.write_text(
-                json.dumps(evidence, indent=2, sort_keys=True) + "\n"
-            )
-            cache_volume.commit()
+            checkpoint()
 
-        evidence["mode_smokes"] = [
-            _run_server_case(
-                f"smoke-{mode.lower()}",
-                "candidate",
-                mode,
-                run_dir,
-                benchmark=False,
+        evidence["mode_smokes"] = []
+        for mode in SMOKE_MODES:
+            evidence["mode_smokes"].append(
+                _run_server_case(
+                    f"smoke-{mode.lower()}",
+                    "candidate",
+                    mode,
+                    run_dir,
+                    benchmark=False,
+                )
             )
-            for mode in SMOKE_MODES
-        ]
+            checkpoint()
         hashes = {run["correctness"]["sha256"] for run in evidence["server_runs"]}
         if len(hashes) != 1:
             raise RuntimeError(f"baseline/candidate output mismatch: {hashes}")
@@ -692,8 +879,20 @@ def validate() -> dict[str, Any]:
             raise RuntimeError(
                 f"FULL-mode smoke outputs differ from baseline: {smoke_hashes}"
             )
+        prefill_hashes = {
+            run["exact_prefill"]["sha256"] for run in evidence["server_runs"]
+        }
+        prefill_hashes.update(
+            smoke["exact_prefill"]["sha256"] for smoke in evidence["mode_smokes"]
+        )
+        if len(prefill_hashes) != 1:
+            raise RuntimeError(
+                f"exact prefill outputs differ across modes: {prefill_hashes}"
+            )
         evidence["abba_summary"] = _summarize_abba(evidence["server_runs"])
         evidence["exact_output_match"] = True
+        evidence["exact_prefill_output_match"] = True
+        evidence["all_configured_graph_shapes_observed"] = True
         evidence["result"] = "completed"
         return evidence
     except BaseException as error:
@@ -708,6 +907,13 @@ def validate() -> dict[str, Any]:
         evidence["gpu_cost_upper_estimate_usd"] = (
             evidence["elapsed_seconds"] * GPU_RATE_USD_PER_SECOND
         )
+        evidence["reserved_total_cost_upper_estimate_usd"] = evidence[
+            "elapsed_seconds"
+        ] * (
+            GPU_RATE_USD_PER_SECOND
+            + HOST_CPUS * CPU_RATE_USD_PER_CORE_SECOND
+            + (HOST_MEMORY_MIB / 1024) * MEMORY_RATE_USD_PER_GIB_SECOND
+        )
         evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
         with contextlib.suppress(Exception):
             cache_volume.commit()
@@ -716,15 +922,15 @@ def validate() -> dict[str, Any]:
 
 @app.local_entrypoint()
 def preflight() -> None:
-    if "@sha256:" not in REGISTRY_IMAGE:
-        raise RuntimeError("VLLM_IMAGE must be pinned by digest")
+    _assert_image_pin()
+    _assert_harness_provenance()
     print(json.dumps(preflight_image.remote(), indent=2))
 
 
 @app.local_entrypoint()
 def stage() -> None:
-    if "@sha256:" not in REGISTRY_IMAGE:
-        raise RuntimeError("VLLM_IMAGE must be pinned by digest")
+    _assert_image_pin()
+    _assert_harness_provenance()
     print(json.dumps(stage_model.remote(), indent=2))
 
 
@@ -734,6 +940,6 @@ def main(gpu: str = "L4") -> None:
         raise RuntimeError("GPU allocation requires explicit user approval")
     if gpu != "L4":
         raise ValueError("this cost-bounded harness permits exactly one L4")
-    if "@sha256:" not in REGISTRY_IMAGE:
-        raise RuntimeError("VLLM_IMAGE must be pinned by digest")
+    _assert_image_pin()
+    _assert_harness_provenance()
     print(json.dumps(validate.with_options(gpu=gpu).remote(), indent=2))
