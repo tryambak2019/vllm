@@ -719,6 +719,98 @@ def _run_gpu_script(arguments: list[str], log: Any) -> dict[str, Any]:
     return json.loads(output.read_text())
 
 
+def _gpu_hardware() -> dict[str, Any]:
+    gpu_row = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,compute_cap,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    ).strip()
+    rows = gpu_row.splitlines()
+    fields = [field.strip() for field in rows[0].split(",")] if len(rows) == 1 else []
+    if len(fields) != 4:
+        raise RuntimeError(f"expected exactly one parseable GPU, received: {gpu_row}")
+    name, compute_capability, memory_mib_text, driver_version = fields
+    memory_mib = int(memory_mib_text)
+    if name != "NVIDIA L4" or compute_capability != "8.9" or memory_mib < 22_000:
+        raise RuntimeError(
+            "expected one NVIDIA L4 with SM 8.9 and at least 22000 MiB, "
+            f"received: {gpu_row}"
+        )
+    return {
+        "name": name,
+        "compute_capability": compute_capability,
+        "memory_mib": memory_mib,
+        "driver_version": driver_version,
+    }
+
+
+@app.function(
+    image=image,
+    volumes={RESULTS_MOUNT: results_volume},
+    timeout=5 * 60,
+    cpu=2.0,
+    memory=4096,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+)
+def diagnose_lifetime() -> dict[str, Any]:
+    """Run only the bounded executable-update lifetime matrix."""
+    _assert_harness_provenance()
+    started = time.monotonic()
+    run_id = "pr-72884-diagnostic-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    run_id += "-" + uuid.uuid4().hex[:8]
+    run_dir = RESULTS_MOUNT / run_id
+    run_dir.mkdir(parents=True)
+    evidence_path = run_dir / "evidence.json"
+    evidence: dict[str, Any] = {
+        "result": "running",
+        "run_id": run_id,
+        "image": REGISTRY_IMAGE,
+        "expected_source_sha": EXPECTED_SOURCE_SHA,
+        "harness_sha": HARNESS_SHA,
+        "modal_app_sha256": MODAL_APP_SHA256,
+        "gpu_script_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
+        ).hexdigest(),
+        "runtime": _assert_exact_build(),
+        "hardware": _gpu_hardware(),
+        "host_resources": {"physical_cpu_cores": 2.0, "memory_mib": 4096},
+    }
+    try:
+        with (run_dir / "diagnostic.log").open("w") as log:
+            evidence["diagnostic"] = _run_gpu_script(
+                ["diagnose", "--output", str(run_dir / "diagnostic.json")], log
+            )
+        evidence["result"] = "completed"
+        return evidence
+    except BaseException as error:
+        evidence.update(
+            result="failed",
+            error=f"{type(error).__name__}: {error}",
+            traceback=traceback.format_exc(),
+        )
+        raise
+    finally:
+        evidence["elapsed_seconds"] = time.monotonic() - started
+        evidence["gpu_cost_upper_estimate_usd"] = (
+            evidence["elapsed_seconds"] * GPU_RATE_USD_PER_SECOND
+        )
+        evidence["reserved_total_cost_upper_estimate_usd"] = evidence[
+            "elapsed_seconds"
+        ] * (
+            GPU_RATE_USD_PER_SECOND
+            + 2.0 * CPU_RATE_USD_PER_CORE_SECOND
+            + 4 * MEMORY_RATE_USD_PER_GIB_SECOND
+        )
+        evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        results_volume.commit()
+
+
 @app.function(
     image=image,
     volumes={
@@ -742,31 +834,7 @@ def validate() -> dict[str, Any]:
     expected_model = {"model": MODEL_ID, "revision": MODEL_REVISION}
     if not marker.exists() or json.loads(marker.read_text()) != expected_model:
         raise RuntimeError("the exact model revision is not staged")
-    gpu_row = subprocess.check_output(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,compute_cap,memory.total,driver_version",
-            "--format=csv,noheader,nounits",
-        ],
-        text=True,
-    ).strip()
-    rows = gpu_row.splitlines()
-    fields = [field.strip() for field in rows[0].split(",")] if len(rows) == 1 else []
-    if len(fields) != 4:
-        raise RuntimeError(f"expected exactly one parseable GPU, received: {gpu_row}")
-    name, compute_capability, memory_mib_text, driver_version = fields
-    memory_mib = int(memory_mib_text)
-    if name != "NVIDIA L4" or compute_capability != "8.9" or memory_mib < 22_000:
-        raise RuntimeError(
-            "expected one NVIDIA L4 with SM 8.9 and at least 22000 MiB, "
-            f"received: {gpu_row}"
-        )
-    hardware = {
-        "name": name,
-        "compute_capability": compute_capability,
-        "memory_mib": memory_mib,
-        "driver_version": driver_version,
-    }
+    hardware = _gpu_hardware()
 
     run_id = "pr-72884-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run_id += "-" + uuid.uuid4().hex[:8]
@@ -949,3 +1017,14 @@ def main(gpu: str = "L4") -> None:
     _assert_image_pin()
     _assert_harness_provenance()
     print(json.dumps(validate.with_options(gpu=gpu).remote(), indent=2))
+
+
+@app.local_entrypoint()
+def diagnostic(gpu: str = "L4") -> None:
+    if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
+        raise RuntimeError("GPU allocation requires explicit user approval")
+    if gpu != "L4":
+        raise ValueError("this cost-bounded harness permits exactly one L4")
+    _assert_image_pin()
+    _assert_harness_provenance()
+    print(json.dumps(diagnose_lifetime.with_options(gpu=gpu).remote(), indent=2))
