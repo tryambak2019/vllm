@@ -9,6 +9,7 @@ import contextlib
 import json
 import random
 import subprocess
+import sys
 import time
 import traceback
 from collections.abc import Callable
@@ -18,6 +19,17 @@ from typing import Any
 import torch
 
 from vllm.v1.worker.gpu.cudagraph_exec_pool import FullCUDAGraphExecPool
+
+ISOLATION_LAYERS = (
+    "raw-cuda-cpp",
+    "cuda-python-direct",
+    "pytorch-template-direct-launch",
+    "pytorch-replay",
+    "vllm-pool",
+)
+ISOLATION_LAUNCHES = 200
+ISOLATION_REPETITIONS = 2
+ISOLATION_ROWS = (1, 7, 31)
 
 
 def _gpu_memory() -> dict[str, int]:
@@ -89,6 +101,191 @@ def _update_exec(runtime: Any, graph_exec: int, graph: Any) -> None:
             "cudaGraphExecUpdate failed: "
             f"error={int(error)}, result={getattr(info, 'result', None)}"
         )
+
+
+def _isolation_order() -> list[int]:
+    order = ([0, 1, 2] * 67)[:ISOLATION_LAUNCHES]
+    random.Random(17).shuffle(order)
+    return order
+
+
+def _check_snapshots(
+    snapshots: torch.Tensor,
+    cases: list[tuple[Any, torch.Tensor, torch.Tensor]],
+    order: list[int],
+) -> dict[str, Any]:
+    torch.accelerator.synchronize()
+    actual = snapshots.cpu()
+    expected = [case[2].flatten().cpu() for case in cases]
+    mismatches = 0
+    first_failure = None
+    max_absolute_difference = 0.0
+    for launch, target in enumerate(order):
+        reference = expected[target]
+        observed = actual[launch, : reference.numel()]
+        difference = (observed - reference).abs()
+        mismatch = difference != 0
+        count = int(mismatch.sum())
+        if not count:
+            continue
+        mismatches += count
+        max_absolute_difference = max(max_absolute_difference, float(difference.max()))
+        if first_failure is None:
+            index = int(mismatch.nonzero()[0])
+            first_failure = {
+                "launch": launch,
+                "template": target,
+                "element": index,
+                "actual": float(observed[index]),
+                "expected": float(reference[index]),
+            }
+    return {
+        "correct": mismatches == 0,
+        "first_failure": first_failure,
+        "launches": len(order),
+        "max_absolute_difference": max_absolute_difference,
+        "mismatches": mismatches,
+        "order": order,
+    }
+
+
+def _run_pytorch_isolation(layer: str) -> dict[str, Any]:
+    from cuda.bindings import runtime
+
+    cases = [_capture(rows) for rows in ISOLATION_ROWS]
+    owner = cases[0][0]
+    external_exec = False
+    if layer == "cuda-python-direct":
+        flag_type = runtime.cudaGraphInstantiateFlags
+        flags = int(flag_type.cudaGraphInstantiateFlagAutoFreeOnLaunch) | int(
+            flag_type.cudaGraphInstantiateFlagUseNodePriority
+        )
+        error, graph_exec = runtime.cudaGraphInstantiateWithFlags(
+            int(owner.raw_cuda_graph()), flags
+        )
+        if int(error) != 0:
+            raise RuntimeError(f"cudaGraphInstantiateWithFlags failed: {int(error)}")
+        graph_exec = int(graph_exec)
+        external_exec = True
+    elif layer != "vllm-pool":
+        owner.instantiate()
+        graph_exec = int(owner.raw_cuda_graph_exec())
+    else:
+        graph_exec = 0
+
+    order = _isolation_order()
+    max_size = max(case[1].numel() for case in cases)
+    snapshots = torch.empty((len(order), max_size), device="cuda", dtype=torch.float32)
+    stream = torch.cuda.current_stream()
+    pool = None
+    if layer == "vllm-pool":
+        pool = FullCUDAGraphExecPool()
+        for index, case in enumerate(cases):
+            pool.register(index, case[0])
+        if pool.num_groups != 1:
+            raise RuntimeError(
+                f"expected one compatibility group, got {pool.num_groups}"
+            )
+
+    try:
+        for launch, target in enumerate(order):
+            if pool is not None:
+                pool.replay(target)
+            else:
+                if target:
+                    _update_exec(runtime, graph_exec, cases[target][0])
+                if layer in (
+                    "cuda-python-direct",
+                    "pytorch-template-direct-launch",
+                ):
+                    result = runtime.cudaGraphLaunch(graph_exec, stream.cuda_stream)
+                    error = result[0] if isinstance(result, tuple) else result
+                    if int(error) != 0:
+                        raise RuntimeError(f"cudaGraphLaunch failed: {int(error)}")
+                else:
+                    owner.replay()
+                if target:
+                    _update_exec(runtime, graph_exec, owner)
+            output = cases[target][1].flatten()
+            snapshots[launch, : output.numel()].copy_(output)
+        return {
+            "layer": layer,
+            "stream": int(stream.cuda_stream),
+            **_check_snapshots(snapshots, cases, order),
+        }
+    finally:
+        if pool is not None:
+            pool.clear()
+        if external_exec:
+            with contextlib.suppress(Exception):
+                runtime.cudaGraphExecDestroy(graph_exec)
+
+
+def _run_raw_cuda_isolation() -> dict[str, Any]:
+    binary = Path("/opt/vllm-validation/cudagraph_exec_update_raw")
+    if not binary.is_file():
+        raise RuntimeError(f"missing raw CUDA helper: {binary}")
+    order = ",".join(map(str, _isolation_order()))
+    result = subprocess.run(
+        [str(binary), order], capture_output=True, text=True, timeout=60
+    )
+    if result.returncode not in (0, 1):
+        raise RuntimeError(
+            f"raw CUDA helper failed ({result.returncode}): {result.stderr.strip()}"
+        )
+    evidence = json.loads(result.stdout)
+    return {"layer": "raw-cuda-cpp", "returncode": result.returncode, **evidence}
+
+
+def run_isolation_layer(layer: str) -> dict[str, Any]:
+    torch.manual_seed(0)
+    if layer == "raw-cuda-cpp":
+        return _run_raw_cuda_isolation()
+    return _run_pytorch_isolation(layer)
+
+
+def isolate_update_layers(output: Path) -> dict[str, Any]:
+    """Run each executable-update layer in a fresh process."""
+    cases = []
+    for repetition in range(ISOLATION_REPETITIONS):
+        for layer in ISOLATION_LAYERS:
+            case_output = output.with_name(f"{output.stem}-{repetition}-{layer}.json")
+            started = time.perf_counter_ns()
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    __file__,
+                    "isolate-layer",
+                    "--layer",
+                    layer,
+                    "--output",
+                    str(case_output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            case = {
+                "layer": layer,
+                "repetition": repetition,
+                "elapsed_ms": (time.perf_counter_ns() - started) / 1_000_000,
+                "returncode": result.returncode,
+                "stderr": result.stderr,
+                "stdout": result.stdout,
+            }
+            if case_output.is_file():
+                case["evidence"] = json.loads(case_output.read_text())
+            cases.append(case)
+    evidence = {
+        "result": "completed",
+        "launches_per_layer": ISOLATION_LAUNCHES,
+        "repetitions": ISOLATION_REPETITIONS,
+        "rows": ISOLATION_ROWS,
+        "seed": 17,
+        "cases": cases,
+    }
+    output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    return evidence
 
 
 def _run_diagnostic_case(
@@ -386,14 +583,32 @@ def measure_memory(mode: str, output: Path) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("pool", "memory", "diagnose"))
+    parser.add_argument(
+        "command", choices=("pool", "memory", "diagnose", "isolate", "isolate-layer")
+    )
     parser.add_argument("--mode", choices=("baseline", "templates", "reuse"))
+    parser.add_argument("--layer", choices=ISOLATION_LAYERS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "pool":
         result = validate_pool(args.output)
     elif args.command == "diagnose":
         result = diagnose_replay_lifetime(args.output)
+    elif args.command == "isolate":
+        result = isolate_update_layers(args.output)
+    elif args.command == "isolate-layer":
+        if args.layer is None:
+            parser.error("isolate-layer requires --layer")
+        try:
+            result = run_isolation_layer(args.layer)
+        except BaseException as error:
+            result = {
+                "layer": args.layer,
+                "status": "error",
+                "error": f"{type(error).__name__}: {error}",
+                "traceback": traceback.format_exc(),
+            }
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     else:
         if args.mode is None:
             parser.error("memory requires --mode")

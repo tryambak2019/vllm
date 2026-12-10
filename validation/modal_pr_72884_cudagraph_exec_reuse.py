@@ -45,6 +45,7 @@ MEMORY_RATE_USD_PER_GIB_SECOND = 0.00000222
 HOST_CPUS = 4.0
 HOST_MEMORY_MIB = 32 * 1024
 GPU_SCRIPT = Path(__file__).with_name("cudagraph_exec_reuse_gpu.py")
+RAW_CUDA_SOURCE = Path(__file__).with_name("cudagraph_exec_update_raw.cu")
 APP_SCRIPT_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 CAPTURE_REQUEST_SIZES = [1, 2, 4, 8, 16, 32, 64]
 PREFILL_CAPTURE_TOKEN_SIZES = [8, 16, 32, 64, 128, 256]
@@ -80,6 +81,16 @@ image = (
                 CACHE_MOUNT / "l4" / EXPECTED_SOURCE_SHA / MODEL_REVISION
             ),
         }
+    )
+    .add_local_file(
+        str(RAW_CUDA_SOURCE),
+        "/opt/vllm-validation/cudagraph_exec_update_raw.cu",
+        copy=True,
+    )
+    .run_commands(
+        "nvcc -O2 -std=c++17 "
+        "/opt/vllm-validation/cudagraph_exec_update_raw.cu "
+        "-o /opt/vllm-validation/cudagraph_exec_update_raw"
     )
     .add_local_file(str(GPU_SCRIPT), "/opt/vllm-validation/pool_gpu.py")
 )
@@ -171,6 +182,12 @@ def preflight_image() -> dict[str, Any]:
         "modal_app_sha256": MODAL_APP_SHA256,
         "gpu_script_sha256": hashlib.sha256(
             Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
+        ).hexdigest(),
+        "raw_cuda_binary_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/cudagraph_exec_update_raw").read_bytes()
+        ).hexdigest(),
+        "raw_cuda_source_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/cudagraph_exec_update_raw.cu").read_bytes()
         ).hexdigest(),
     }
 
@@ -813,6 +830,76 @@ def diagnose_lifetime() -> dict[str, Any]:
 
 @app.function(
     image=image,
+    volumes={RESULTS_MOUNT: results_volume},
+    timeout=5 * 60,
+    cpu=2.0,
+    memory=4096,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+)
+def isolate_update_layers() -> dict[str, Any]:
+    """Locate the first failing CUDA graph update/launch integration layer."""
+    _assert_harness_provenance()
+    started = time.monotonic()
+    run_id = "pr-72884-isolation-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    run_id += "-" + uuid.uuid4().hex[:8]
+    run_dir = RESULTS_MOUNT / run_id
+    run_dir.mkdir(parents=True)
+    evidence_path = run_dir / "evidence.json"
+    evidence: dict[str, Any] = {
+        "result": "running",
+        "run_id": run_id,
+        "image": REGISTRY_IMAGE,
+        "expected_source_sha": EXPECTED_SOURCE_SHA,
+        "harness_sha": HARNESS_SHA,
+        "modal_app_sha256": MODAL_APP_SHA256,
+        "gpu_script_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
+        ).hexdigest(),
+        "raw_cuda_binary_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/cudagraph_exec_update_raw").read_bytes()
+        ).hexdigest(),
+        "raw_cuda_source_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/cudagraph_exec_update_raw.cu").read_bytes()
+        ).hexdigest(),
+        "runtime": _assert_exact_build(),
+        "hardware": _gpu_hardware(),
+        "host_resources": {"physical_cpu_cores": 2.0, "memory_mib": 4096},
+    }
+    try:
+        with (run_dir / "isolation.log").open("w") as log:
+            evidence["isolation"] = _run_gpu_script(
+                ["isolate", "--output", str(run_dir / "isolation.json")], log
+            )
+        evidence["result"] = "completed"
+        return evidence
+    except BaseException as error:
+        evidence.update(
+            result="failed",
+            error=f"{type(error).__name__}: {error}",
+            traceback=traceback.format_exc(),
+        )
+        raise
+    finally:
+        evidence["elapsed_seconds"] = time.monotonic() - started
+        evidence["gpu_cost_upper_estimate_usd"] = (
+            evidence["elapsed_seconds"] * GPU_RATE_USD_PER_SECOND
+        )
+        evidence["reserved_total_cost_upper_estimate_usd"] = evidence[
+            "elapsed_seconds"
+        ] * (
+            GPU_RATE_USD_PER_SECOND
+            + 2.0 * CPU_RATE_USD_PER_CORE_SECOND
+            + 4 * MEMORY_RATE_USD_PER_GIB_SECOND
+        )
+        evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        results_volume.commit()
+
+
+@app.function(
+    image=image,
     volumes={
         MODEL_MOUNT: model_volume,
         CACHE_MOUNT: cache_volume,
@@ -1028,3 +1115,14 @@ def diagnostic(gpu: str = "L4") -> None:
     _assert_image_pin()
     _assert_harness_provenance()
     print(json.dumps(diagnose_lifetime.with_options(gpu=gpu).remote(), indent=2))
+
+
+@app.local_entrypoint()
+def isolation(gpu: str = "L4") -> None:
+    if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
+        raise RuntimeError("GPU allocation requires explicit user approval")
+    if gpu != "L4":
+        raise ValueError("this cost-bounded harness permits exactly one L4")
+    _assert_image_pin()
+    _assert_harness_provenance()
+    print(json.dumps(isolate_update_layers.with_options(gpu=gpu).remote(), indent=2))
