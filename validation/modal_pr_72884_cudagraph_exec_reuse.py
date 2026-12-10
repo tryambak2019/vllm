@@ -900,6 +900,70 @@ def isolate_update_layers() -> dict[str, Any]:
 
 @app.function(
     image=image,
+    volumes={RESULTS_MOUNT: results_volume},
+    timeout=5 * 60,
+    cpu=2.0,
+    memory=4096,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+)
+def resolve_historical_failure() -> dict[str, Any]:
+    """Separate rejected-update, interleaving, and snapshot variables."""
+    _assert_harness_provenance()
+    started = time.monotonic()
+    run_id = "pr-72884-resolution-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    run_id += "-" + uuid.uuid4().hex[:8]
+    run_dir = RESULTS_MOUNT / run_id
+    run_dir.mkdir(parents=True)
+    evidence_path = run_dir / "evidence.json"
+    evidence: dict[str, Any] = {
+        "result": "running",
+        "run_id": run_id,
+        "image": REGISTRY_IMAGE,
+        "expected_source_sha": EXPECTED_SOURCE_SHA,
+        "harness_sha": HARNESS_SHA,
+        "modal_app_sha256": MODAL_APP_SHA256,
+        "gpu_script_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
+        ).hexdigest(),
+        "runtime": _assert_exact_build(),
+        "hardware": _gpu_hardware(),
+        "host_resources": {"physical_cpu_cores": 2.0, "memory_mib": 4096},
+    }
+    try:
+        with (run_dir / "resolution.log").open("w") as log:
+            evidence["resolution"] = _run_gpu_script(
+                ["resolve", "--output", str(run_dir / "resolution.json")], log
+            )
+        evidence["result"] = "completed"
+        return evidence
+    except BaseException as error:
+        evidence.update(
+            result="failed",
+            error=f"{type(error).__name__}: {error}",
+            traceback=traceback.format_exc(),
+        )
+        raise
+    finally:
+        evidence["elapsed_seconds"] = time.monotonic() - started
+        evidence["gpu_cost_upper_estimate_usd"] = (
+            evidence["elapsed_seconds"] * GPU_RATE_USD_PER_SECOND
+        )
+        evidence["reserved_total_cost_upper_estimate_usd"] = evidence[
+            "elapsed_seconds"
+        ] * (
+            GPU_RATE_USD_PER_SECOND
+            + 2.0 * CPU_RATE_USD_PER_CORE_SECOND
+            + 4 * MEMORY_RATE_USD_PER_GIB_SECOND
+        )
+        evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+        results_volume.commit()
+
+
+@app.function(
+    image=image,
     volumes={
         MODEL_MOUNT: model_volume,
         CACHE_MOUNT: cache_volume,
@@ -1126,3 +1190,16 @@ def isolation(gpu: str = "L4") -> None:
     _assert_image_pin()
     _assert_harness_provenance()
     print(json.dumps(isolate_update_layers.with_options(gpu=gpu).remote(), indent=2))
+
+
+@app.local_entrypoint()
+def resolution(gpu: str = "L4") -> None:
+    if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
+        raise RuntimeError("GPU allocation requires explicit user approval")
+    if gpu != "L4":
+        raise ValueError("this cost-bounded harness permits exactly one L4")
+    _assert_image_pin()
+    _assert_harness_provenance()
+    print(
+        json.dumps(resolve_historical_failure.with_options(gpu=gpu).remote(), indent=2)
+    )

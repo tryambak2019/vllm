@@ -30,6 +30,12 @@ ISOLATION_LAYERS = (
 ISOLATION_LAUNCHES = 200
 ISOLATION_REPETITIONS = 2
 ISOLATION_ROWS = (1, 7, 31)
+RESOLUTION_VARIANTS = (
+    "historical-final",
+    "historical-snapshots",
+    "probe-no-other-exec",
+    "two-exec-no-probe",
+)
 
 
 def _gpu_memory() -> dict[str, int]:
@@ -283,6 +289,115 @@ def isolate_update_layers(output: Path) -> dict[str, Any]:
         "rows": ISOLATION_ROWS,
         "seed": 17,
         "cases": cases,
+    }
+    output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    return evidence
+
+
+def _historical_order() -> list[int]:
+    order = [0, 1, 2, 3] * 50
+    random.Random(17).shuffle(order)
+    return order
+
+
+def run_resolution_variant(variant: str) -> dict[str, Any]:
+    """Separate the historical rejected-update and interleaving variables."""
+    torch.manual_seed(0)
+    cases = [
+        _capture(1),
+        _capture(7),
+        _capture(31),
+        _capture(7, incompatible=True),
+    ]
+    order = _historical_order()
+    primary = FullCUDAGraphExecPool()
+    secondary = None
+    if variant == "two-exec-no-probe":
+        for index in range(3):
+            primary.register(index, cases[index][0])
+        secondary = FullCUDAGraphExecPool()
+        secondary.register(3, cases[3][0])
+    else:
+        for index, case in enumerate(cases):
+            primary.register(index, case[0])
+
+    snapshots = None
+    if variant == "historical-snapshots":
+        snapshots = torch.empty(
+            (len(order), max(case[1].numel() for case in cases)),
+            device="cuda",
+            dtype=torch.float32,
+        )
+
+    try:
+        for launch, requested in enumerate(order):
+            target = requested
+            if variant == "probe-no-other-exec" and requested == 3:
+                target = 0
+            if secondary is not None and target == 3:
+                secondary.replay(target)
+            else:
+                primary.replay(target)
+            if snapshots is not None:
+                output = cases[target][1].flatten()
+                snapshots[launch, : output.numel()].copy_(output)
+
+        final = _check_outputs({str(index): case for index, case in enumerate(cases)})
+        evidence = {
+            "variant": variant,
+            "launches": len(order),
+            "order": order,
+            "primary_groups": primary.num_groups,
+            "secondary_groups": secondary.num_groups if secondary is not None else 0,
+            "final": final,
+        }
+        if snapshots is not None:
+            evidence["snapshots"] = _check_snapshots(snapshots, cases, order)
+        return evidence
+    finally:
+        primary.clear()
+        if secondary is not None:
+            secondary.clear()
+
+
+def resolve_historical_failure(output: Path) -> dict[str, Any]:
+    """Run exact and single-variable historical pool controls."""
+    cases = []
+    for repetition in range(ISOLATION_REPETITIONS):
+        for variant in RESOLUTION_VARIANTS:
+            case_output = output.with_name(f"{output.stem}-{repetition}-{variant}.json")
+            started = time.perf_counter_ns()
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    __file__,
+                    "resolve-variant",
+                    "--variant",
+                    variant,
+                    "--output",
+                    str(case_output),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            case = {
+                "variant": variant,
+                "repetition": repetition,
+                "elapsed_ms": (time.perf_counter_ns() - started) / 1_000_000,
+                "returncode": result.returncode,
+                "stderr": result.stderr,
+                "stdout": result.stdout,
+            }
+            if case_output.is_file():
+                case["evidence"] = json.loads(case_output.read_text())
+            cases.append(case)
+    evidence = {
+        "result": "completed",
+        "launches_per_variant": 200,
+        "repetitions": ISOLATION_REPETITIONS,
+        "seed": 17,
+        "variants": cases,
     }
     output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     return evidence
@@ -584,10 +699,20 @@ def measure_memory(mode: str, output: Path) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "command", choices=("pool", "memory", "diagnose", "isolate", "isolate-layer")
+        "command",
+        choices=(
+            "pool",
+            "memory",
+            "diagnose",
+            "isolate",
+            "isolate-layer",
+            "resolve",
+            "resolve-variant",
+        ),
     )
     parser.add_argument("--mode", choices=("baseline", "templates", "reuse"))
     parser.add_argument("--layer", choices=ISOLATION_LAYERS)
+    parser.add_argument("--variant", choices=RESOLUTION_VARIANTS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "pool":
@@ -604,6 +729,21 @@ def main() -> None:
         except BaseException as error:
             result = {
                 "layer": args.layer,
+                "status": "error",
+                "error": f"{type(error).__name__}: {error}",
+                "traceback": traceback.format_exc(),
+            }
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    elif args.command == "resolve":
+        result = resolve_historical_failure(args.output)
+    elif args.command == "resolve-variant":
+        if args.variant is None:
+            parser.error("resolve-variant requires --variant")
+        try:
+            result = run_resolution_variant(args.variant)
+        except BaseException as error:
+            result = {
+                "variant": args.variant,
                 "status": "error",
                 "error": f"{type(error).__name__}: {error}",
                 "traceback": traceback.format_exc(),
