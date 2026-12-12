@@ -36,7 +36,6 @@
     "device": "cuda",
     "before_ramp": {
       "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-      "uuid": "GPU-53f4b3d3-36c5-77c7-5233-4e81ea81998f",
       "driver_version": "610.57.04",
       "pstate": "P0",
       "clocks.current.sm": "1185",
@@ -48,7 +47,6 @@
     },
     "before_timing": {
       "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-      "uuid": "GPU-53f4b3d3-36c5-77c7-5233-4e81ea81998f",
       "driver_version": "610.57.04",
       "pstate": "P0",
       "clocks.current.sm": "2415",
@@ -60,7 +58,6 @@
     },
     "after_timing": {
       "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
-      "uuid": "GPU-53f4b3d3-36c5-77c7-5233-4e81ea81998f",
       "driver_version": "610.57.04",
       "pstate": "P0",
       "clocks.current.sm": "2332",
