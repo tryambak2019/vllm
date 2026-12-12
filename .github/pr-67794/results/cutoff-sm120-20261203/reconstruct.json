@@ -1,0 +1,52 @@
+{
+  "label": "reconstruct",
+  "variant": "reconstruct",
+  "commit": "f56fb3cd6691398bd0520d02fe1b51fad068d1c2",
+  "extension_sha256": "b620b201fafe6e3a8055b6c0355ff2655dedf3836cc40cba0eae2fb23035f4e1",
+  "results": [
+    {
+      "shape": {"m": 32, "k": 4096, "n": 4096, "group_size": 128, "bits": 4},
+      "correctness": {"relative_l2": 0.0009692393359728158, "limit": 0.01},
+      "timing": {
+        "median_us": 57.633500000000005,
+        "trials_us": [57.67999999999999, 57.575, 57.638999999999996, 57.633500000000005, 57.6965, 57.6325, 57.5215],
+        "minimum_effective_gbps": 160.33341719659572
+      }
+    },
+    {
+      "shape": {"m": 50, "k": 4096, "n": 4096, "group_size": 128, "bits": 4},
+      "correctness": {"relative_l2": 0.000979811418801546, "limit": 0.01},
+      "timing": {
+        "median_us": 62.225,
+        "trials_us": [62.369, 62.4, 62.113, 62.464, 62.225, 62.1015, 62.208],
+        "minimum_effective_gbps": 153.24207312173564
+      }
+    },
+    {
+      "shape": {"m": 64, "k": 4096, "n": 4096, "group_size": 128, "bits": 4},
+      "correctness": {"relative_l2": 0.0009773463243618608, "limit": 0.01},
+      "timing": {
+        "median_us": 62.97800000000001,
+        "trials_us": [63.11900000000001, 63.18450000000001, 62.97800000000001, 62.6915, 63.277, 62.762, 62.89600000000001],
+        "minimum_effective_gbps": 155.05198640795197
+      }
+    }
+  ],
+  "protocol": {
+    "method": "FlashInfer CUPTI, CUDA graph, cold L2",
+    "repeat_iters": 100,
+    "trials": 7,
+    "ramp_seconds": 60.0,
+    "ramp_calls": 1844800
+  },
+  "environment": {
+    "torch": "2.14.0+cu132",
+    "torch_cuda": "13.2",
+    "cupti_python": "13.5.0",
+    "device": "cuda",
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "driver_version": "620.70.06",
+    "power_limit_w": 600.0,
+    "default_power_limit_w": 600.0
+  }
+}
