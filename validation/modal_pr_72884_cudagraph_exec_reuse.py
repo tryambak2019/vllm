@@ -45,6 +45,7 @@ MEMORY_RATE_USD_PER_GIB_SECOND = 0.00000222
 HOST_CPUS = 4.0
 HOST_MEMORY_MIB = 32 * 1024
 GPU_SCRIPT = Path(__file__).with_name("cudagraph_exec_reuse_gpu.py")
+SCIENCE_SCRIPT = Path(__file__).with_name("cudagraph_exec_reuse_science.py")
 RAW_CUDA_SOURCE = Path(__file__).with_name("cudagraph_exec_update_raw.cu")
 APP_SCRIPT_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 CAPTURE_REQUEST_SIZES = [1, 2, 4, 8, 16, 32, 64]
@@ -91,6 +92,9 @@ image = (
         "nvcc -O2 -std=c++17 "
         "/opt/vllm-validation/cudagraph_exec_update_raw.cu "
         "-o /opt/vllm-validation/cudagraph_exec_update_raw"
+    )
+    .add_local_file(
+        str(SCIENCE_SCRIPT), "/opt/vllm-validation/cudagraph_exec_reuse_science.py"
     )
     .add_local_file(str(GPU_SCRIPT), "/opt/vllm-validation/pool_gpu.py")
 )
@@ -182,6 +186,9 @@ def preflight_image() -> dict[str, Any]:
         "modal_app_sha256": MODAL_APP_SHA256,
         "gpu_script_sha256": hashlib.sha256(
             Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
+        ).hexdigest(),
+        "science_script_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/cudagraph_exec_reuse_science.py").read_bytes()
         ).hexdigest(),
         "raw_cuda_binary_sha256": hashlib.sha256(
             Path("/opt/vllm-validation/cudagraph_exec_update_raw").read_bytes()
@@ -909,11 +916,11 @@ def isolate_update_layers() -> dict[str, Any]:
     buffer_containers=0,
     scaledown_window=2,
 )
-def resolve_historical_failure() -> dict[str, Any]:
-    """Separate rejected-update, interleaving, and snapshot variables."""
+def resolve_science() -> dict[str, Any]:
+    """Run the fail-closed eight-arm executable-reuse science matrix."""
     _assert_harness_provenance()
     started = time.monotonic()
-    run_id = "pr-72884-resolution-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    run_id = "pr-72884-science-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run_id += "-" + uuid.uuid4().hex[:8]
     run_dir = RESULTS_MOUNT / run_id
     run_dir.mkdir(parents=True)
@@ -928,14 +935,17 @@ def resolve_historical_failure() -> dict[str, Any]:
         "gpu_script_sha256": hashlib.sha256(
             Path("/opt/vllm-validation/pool_gpu.py").read_bytes()
         ).hexdigest(),
+        "science_script_sha256": hashlib.sha256(
+            Path("/opt/vllm-validation/cudagraph_exec_reuse_science.py").read_bytes()
+        ).hexdigest(),
         "runtime": _assert_exact_build(),
         "hardware": _gpu_hardware(),
         "host_resources": {"physical_cpu_cores": 2.0, "memory_mib": 4096},
     }
     try:
-        with (run_dir / "resolution.log").open("w") as log:
-            evidence["resolution"] = _run_gpu_script(
-                ["resolve", "--output", str(run_dir / "resolution.json")], log
+        with (run_dir / "science.log").open("w") as log:
+            evidence["science"] = _run_gpu_script(
+                ["science", "--output", str(run_dir / "science.json")], log
             )
         evidence["result"] = "completed"
         return evidence
@@ -1193,13 +1203,11 @@ def isolation(gpu: str = "L4") -> None:
 
 
 @app.local_entrypoint()
-def resolution(gpu: str = "L4") -> None:
+def science(gpu: str = "L4") -> None:
     if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
         raise RuntimeError("GPU allocation requires explicit user approval")
     if gpu != "L4":
         raise ValueError("this cost-bounded harness permits exactly one L4")
     _assert_image_pin()
     _assert_harness_provenance()
-    print(
-        json.dumps(resolve_historical_failure.with_options(gpu=gpu).remote(), indent=2)
-    )
+    print(json.dumps(resolve_science.with_options(gpu=gpu).remote(), indent=2))

@@ -17,6 +17,13 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from cudagraph_exec_reuse_science import (
+    SCIENCE_ARMS,
+    SCIENCE_LAUNCHES,
+    SCIENCE_REPETITIONS,
+    arm_spec,
+    interpret_science,
+)
 
 from vllm.v1.worker.gpu.cudagraph_exec_pool import FullCUDAGraphExecPool
 
@@ -30,12 +37,6 @@ ISOLATION_LAYERS = (
 ISOLATION_LAUNCHES = 200
 ISOLATION_REPETITIONS = 2
 ISOLATION_ROWS = (1, 7, 31)
-RESOLUTION_VARIANTS = (
-    "historical-final",
-    "historical-snapshots",
-    "probe-no-other-exec",
-    "two-exec-no-probe",
-)
 
 
 def _gpu_memory() -> dict[str, int]:
@@ -294,86 +295,170 @@ def isolate_update_layers(output: Path) -> dict[str, Any]:
     return evidence
 
 
-def _historical_order() -> list[int]:
-    order = [0, 1, 2, 3] * 50
+def _science_order(targets: int) -> list[int]:
+    order = ([*range(targets)] * (SCIENCE_LAUNCHES // targets + 1))[:SCIENCE_LAUNCHES]
     random.Random(17).shuffle(order)
     return order
 
 
-def run_resolution_variant(variant: str) -> dict[str, Any]:
-    """Separate the historical rejected-update and interleaving variables."""
-    torch.manual_seed(0)
-    cases = [
-        _capture(1),
-        _capture(7),
-        _capture(31),
-        _capture(7, incompatible=True),
-    ]
-    order = _historical_order()
-    primary = FullCUDAGraphExecPool()
-    secondary = None
-    if variant == "two-exec-no-probe":
-        for index in range(3):
-            primary.register(index, cases[index][0])
-        secondary = FullCUDAGraphExecPool()
-        secondary.register(3, cases[3][0])
-    else:
-        for index, case in enumerate(cases):
-            primary.register(index, case[0])
+def _ownership_observation(
+    stage: str,
+    cases: list[tuple[Any, torch.Tensor, torch.Tensor]],
+    *,
+    primary: Any | None = None,
+    secondary: Any | None = None,
+    pool: FullCUDAGraphExecPool | None = None,
+) -> dict[str, Any]:
+    free, total = torch.accelerator.get_memory_info()
+    return {
+        "stage": stage,
+        "stream": int(torch.cuda.current_stream().cuda_stream),
+        "free_bytes": free,
+        "total_bytes": total,
+        "allocated_bytes": torch.accelerator.memory_allocated(),
+        "reserved_bytes": torch.accelerator.memory_reserved(),
+        "raw_graph_handles": [int(case[0].raw_cuda_graph()) for case in cases],
+        "output_data_ptrs": [case[1].data_ptr() for case in cases],
+        "expected_data_ptrs": [case[2].data_ptr() for case in cases],
+        "primary_exec_handle": (
+            int(primary.raw_cuda_graph_exec()) if primary is not None else None
+        ),
+        "secondary_exec_handle": (
+            int(secondary.raw_cuda_graph_exec()) if secondary is not None else None
+        ),
+        "pool_graphs": pool.num_graphs if pool is not None else 0,
+        "pool_groups": pool.num_groups if pool is not None else 0,
+    }
 
-    snapshots = None
-    if variant == "historical-snapshots":
-        snapshots = torch.empty(
-            (len(order), max(case[1].numel() for case in cases)),
-            device="cuda",
-            dtype=torch.float32,
+
+def _rejected_update_probe(graph_exec: int, graph: Any) -> dict[str, int]:
+    from cuda.bindings import runtime
+
+    error, info = runtime.cudaGraphExecUpdate(graph_exec, int(graph.raw_cuda_graph()))
+    error = int(error)
+    result = int(getattr(info, "result", -1))
+    success = int(runtime.cudaGraphExecUpdateResult.cudaGraphExecUpdateSuccess)
+    update_failure = int(runtime.cudaError_t.cudaErrorGraphExecUpdateFailure)
+    if error not in (0, update_failure):
+        raise RuntimeError(f"incompatible update probe returned CUDA error {error}")
+    if error == 0 and result == success:
+        raise RuntimeError("incompatible update probe unexpectedly succeeded")
+    return {
+        "cuda_error": error,
+        "update_failure_error": update_failure,
+        "update_result": result,
+        "success_result": success,
+    }
+
+
+def run_science_arm(arm_id: str) -> dict[str, Any]:
+    """Run one condition in a fresh process with a snapshot after every launch."""
+    torch.manual_seed(0)
+    spec = arm_spec(arm_id)
+    rows = [1, 7, 31]
+    if spec["fourth_template"] == "compatible":
+        rows.append(15)
+    cases = [_capture(value) for value in rows[: spec["compatible_templates"]]]
+    if spec["fourth_template"] == "incompatible":
+        cases.append(_capture(7, incompatible=True))
+
+    observations = [_ownership_observation("captured", cases)]
+    primary = None
+    secondary = None
+    pool = None
+    probe = None
+    if spec["pool"]:
+        pool = FullCUDAGraphExecPool()
+        for index, case in enumerate(cases):
+            pool.register(index, case[0])
+        if pool.num_groups != 2:
+            raise RuntimeError(
+                f"historical arm expected two groups, got {pool.num_groups}"
+            )
+    else:
+        primary = cases[0][0]
+        primary.instantiate()
+        if spec["rejected_probe"]:
+            probe = _rejected_update_probe(
+                int(primary.raw_cuda_graph_exec()), cases[-1][0]
+            )
+        if spec["second_exec"]:
+            secondary = cases[-1][0]
+            secondary.instantiate()
+    observations.append(
+        _ownership_observation(
+            "prepared",
+            cases,
+            primary=primary,
+            secondary=secondary,
+            pool=pool,
         )
+    )
+
+    targets = len(cases) if spec["pool"] else min(3, len(cases))
+    order = _science_order(targets)
+    snapshots = torch.empty(
+        (len(order), max(case[1].numel() for case in cases)),
+        device="cuda",
+        dtype=torch.float32,
+    )
+    from cuda.bindings import runtime
 
     try:
-        for launch, requested in enumerate(order):
-            target = requested
-            if variant == "probe-no-other-exec" and requested == 3:
-                target = 0
-            if secondary is not None and target == 3:
-                secondary.replay(target)
+        for launch, target in enumerate(order):
+            if pool is not None:
+                pool.replay(target)
             else:
-                primary.replay(target)
-            if snapshots is not None:
-                output = cases[target][1].flatten()
-                snapshots[launch, : output.numel()].copy_(output)
-
-        final = _check_outputs({str(index): case for index, case in enumerate(cases)})
-        evidence = {
-            "variant": variant,
-            "launches": len(order),
-            "order": order,
-            "primary_groups": primary.num_groups,
-            "secondary_groups": secondary.num_groups if secondary is not None else 0,
-            "final": final,
+                if primary is None:
+                    raise RuntimeError("direct science arm has no primary executable")
+                graph_exec = int(primary.raw_cuda_graph_exec())
+                if target:
+                    _update_exec(runtime, graph_exec, cases[target][0])
+                primary.replay()
+                if target:
+                    _update_exec(runtime, graph_exec, primary)
+            output = cases[target][1].flatten()
+            snapshots[launch, : output.numel()].copy_(output)
+        snapshot_evidence = _check_snapshots(snapshots, cases, order)
+        observations.append(
+            _ownership_observation(
+                "completed",
+                cases,
+                primary=primary,
+                secondary=secondary,
+                pool=pool,
+            )
+        )
+        return {
+            "status": "completed",
+            "arm": arm_id,
+            "spec": spec,
+            "rejected_probe": probe,
+            "ownership": observations,
+            "snapshots": snapshot_evidence,
         }
-        if snapshots is not None:
-            evidence["snapshots"] = _check_snapshots(snapshots, cases, order)
-        return evidence
     finally:
-        primary.clear()
-        if secondary is not None:
-            secondary.clear()
+        if pool is not None:
+            pool.clear()
 
 
-def resolve_historical_failure(output: Path) -> dict[str, Any]:
-    """Run exact and single-variable historical pool controls."""
+def resolve_science(output: Path) -> dict[str, Any]:
+    """Run the eight-arm matrix in fresh processes and interpret it mechanically."""
     cases = []
-    for repetition in range(ISOLATION_REPETITIONS):
-        for variant in RESOLUTION_VARIANTS:
-            case_output = output.with_name(f"{output.stem}-{repetition}-{variant}.json")
+    for repetition in range(SCIENCE_REPETITIONS):
+        for spec in SCIENCE_ARMS:
+            arm_id = spec["id"]
+            case_output = output.with_name(
+                f"{output.stem}-{repetition}-arm-{arm_id}.json"
+            )
             started = time.perf_counter_ns()
             result = subprocess.run(
                 [
                     sys.executable,
                     __file__,
-                    "resolve-variant",
-                    "--variant",
-                    variant,
+                    "science-arm",
+                    "--arm",
+                    arm_id,
                     "--output",
                     str(case_output),
                 ],
@@ -382,7 +467,7 @@ def resolve_historical_failure(output: Path) -> dict[str, Any]:
                 timeout=90,
             )
             case = {
-                "variant": variant,
+                "arm": arm_id,
                 "repetition": repetition,
                 "elapsed_ms": (time.perf_counter_ns() - started) / 1_000_000,
                 "returncode": result.returncode,
@@ -392,12 +477,15 @@ def resolve_historical_failure(output: Path) -> dict[str, Any]:
             if case_output.is_file():
                 case["evidence"] = json.loads(case_output.read_text())
             cases.append(case)
+    interpretation = interpret_science(cases)
     evidence = {
         "result": "completed",
-        "launches_per_variant": 200,
-        "repetitions": ISOLATION_REPETITIONS,
+        "arms": list(SCIENCE_ARMS),
+        "launches_per_arm": SCIENCE_LAUNCHES,
+        "repetitions": SCIENCE_REPETITIONS,
         "seed": 17,
-        "variants": cases,
+        "cases": cases,
+        "interpretation": interpretation,
     }
     output.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     return evidence
@@ -706,13 +794,13 @@ def main() -> None:
             "diagnose",
             "isolate",
             "isolate-layer",
-            "resolve",
-            "resolve-variant",
+            "science",
+            "science-arm",
         ),
     )
     parser.add_argument("--mode", choices=("baseline", "templates", "reuse"))
     parser.add_argument("--layer", choices=ISOLATION_LAYERS)
-    parser.add_argument("--variant", choices=RESOLUTION_VARIANTS)
+    parser.add_argument("--arm", choices=tuple(spec["id"] for spec in SCIENCE_ARMS))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "pool":
@@ -734,16 +822,16 @@ def main() -> None:
                 "traceback": traceback.format_exc(),
             }
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    elif args.command == "resolve":
-        result = resolve_historical_failure(args.output)
-    elif args.command == "resolve-variant":
-        if args.variant is None:
-            parser.error("resolve-variant requires --variant")
+    elif args.command == "science":
+        result = resolve_science(args.output)
+    elif args.command == "science-arm":
+        if args.arm is None:
+            parser.error("science-arm requires --arm")
         try:
-            result = run_resolution_variant(args.variant)
+            result = run_science_arm(args.arm)
         except BaseException as error:
             result = {
-                "variant": args.variant,
+                "arm": args.arm,
                 "status": "error",
                 "error": f"{type(error).__name__}: {error}",
                 "traceback": traceback.format_exc(),
