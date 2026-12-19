@@ -14,7 +14,7 @@ readonly results_volume='vllm-openvla-step1-results'
 worktree=${VLLM_OPENVLA_WORKTREE:-$default_worktree}
 modal_app="$worktree/validation/openvla_step1/modal_app.py"
 poll_seconds=${GITHUB_POLL_SECONDS:-15}
-modal=(uvx --from modal==1.7.1 --with regex==2026.2.28 modal)
+modal=(uvx --from modal==1.7.1 modal)
 
 usage() {
   cat <<'EOF'

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from datasets import Image as DatasetImage
 from datasets import load_dataset
 
 MODEL_ID = "openvla/openvla-7b"
@@ -42,6 +43,7 @@ def main() -> None:
     if not parquet_files:
         raise RuntimeError("pinned dataset snapshot contains no parquet files")
     dataset = load_dataset("parquet", data_files=parquet_files, split="train")
+    dataset = dataset.cast_column("image", DatasetImage(decode=False))
     if len(dataset) != 60:
         raise RuntimeError(f"expected 60 dataset rows, found {len(dataset)}")
 
@@ -49,8 +51,12 @@ def main() -> None:
     image_dir.mkdir(parents=True, exist_ok=True)
     cases = []
     for index, row in enumerate(dataset):
-        image_path = image_dir / f"{index:03d}.png"
-        row["image"].convert("RGB").save(image_path, format="PNG")
+        image_path = image_dir / f"{index:03d}.image"
+        encoded = row["image"]
+        image_bytes = encoded["bytes"]
+        if image_bytes is None:
+            image_bytes = Path(encoded["path"]).read_bytes()
+        image_path.write_bytes(image_bytes)
         cases.append(
             {
                 "index": index,

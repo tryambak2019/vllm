@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import modal
-import regex as re
 
 APP_NAME = "vllm-openvla-step1"
 DEFAULT_IMAGE = "ghcr.io/tryambak2019/vllm-openvla-step1:step1-dev"
@@ -29,6 +28,8 @@ MODEL_MOUNT = Path("/models")
 MODEL_DIR = MODEL_MOUNT / "openvla-7b"
 DATASET_MOUNT = Path("/dataset")
 RESULTS_MOUNT = Path("/results")
+STAGE_SCRIPT = Path("/opt/openvla-step1/stage_inputs.py")
+PPL_SCRIPT = Path("/opt/openvla-step1/ppl_worker.py")
 MAX_LOG_BYTES = 20 * 1024 * 1024
 PPL_TOLERANCE = 0.01
 
@@ -39,6 +40,13 @@ image = modal.Image.from_registry(
     add_python="3.14",
     platform="linux/amd64",
 ).env({"VLLM_IMAGE": REGISTRY_IMAGE})
+for local_name, remote_path in (
+    ("stage_inputs.py", STAGE_SCRIPT),
+    ("ppl_worker.py", PPL_SCRIPT),
+):
+    image = image.add_local_file(
+        Path(__file__).with_name(local_name), str(remote_path), copy=True
+    )
 model_volume = modal.Volume.from_name(
     "vllm-openvla-step1-models", create_if_missing=True, version=2
 )
@@ -115,27 +123,50 @@ def stage_inputs() -> dict[str, Any]:
         timeout=100 * 60,
     )
     output = subprocess.run(
-        ["/opt/openvla-stage/bin/python", "/opt/openvla-step1/stage_inputs.py"],
-        check=True,
+        ["/opt/openvla-stage/bin/python", str(STAGE_SCRIPT)],
+        check=False,
         capture_output=True,
         env=_subprocess_env(offline=False),
         text=True,
         timeout=10 * 60,
     )
+    if output.returncode:
+        detail = _redact((output.stdout + output.stderr)[-4000:])
+        raise RuntimeError(f"input staging failed ({output.returncode}):\n{detail}")
     result = json.loads(output.stdout.splitlines()[-1])
     model_volume.commit()
     dataset_volume.commit()
     return {**result, "cached": False}
 
 
-_QUERY = re.compile(r"(https?://[^\s?]+)\?[^\s]+")
-_SECRET = re.compile(
-    r"(?i)(authorization|hf_token|token|secret|password)([=: ]+)([^\s,;]+)"
-)
-
-
 def _redact(text: str) -> str:
-    return _SECRET.sub(r"\1\2[REDACTED]", _QUERY.sub(r"\1?[REDACTED]", text))
+    sensitive = ("authorization", "hf_token", "token", "secret", "password")
+    lowered = text.lower()
+    for fragment in sensitive:
+        offset = 0
+        while (start := lowered.find(fragment, offset)) >= 0:
+            end = start + len(fragment)
+            if end < len(text) and text[end] in "=: ":
+                return "[REDACTED]\n" if text.endswith("\n") else "[REDACTED]"
+            offset = end
+    for scheme in ("https://", "http://"):
+        offset = 0
+        while (url_start := text.find(scheme, offset)) >= 0:
+            query_start = text.find("?", url_start)
+            url_end = min(
+                (
+                    end
+                    for end in (text.find(" ", url_start), text.find("\n", url_start))
+                    if end >= 0
+                ),
+                default=len(text),
+            )
+            if query_start < 0 or query_start >= url_end:
+                offset = url_end
+                continue
+            text = text[:query_start] + "?[REDACTED]" + text[url_end:]
+            offset = query_start + len("?[REDACTED]")
+    return text
 
 
 def _run_logged(
@@ -293,8 +324,11 @@ def validate() -> dict[str, Any]:
                 "--output",
                 str(result_path),
             ]
+            command_env = env.copy()
+            if engine == "vllm":
+                command_env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             command_result = _run_logged(
-                command, run_dir / f"{engine}.log", 50 * 60, env
+                command, run_dir / f"{engine}.log", 50 * 60, command_env
             )
             commands.append(command_result)
             if command_result["returncode"] != 0 or not result_path.exists():

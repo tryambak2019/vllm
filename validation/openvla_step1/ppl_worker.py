@@ -37,7 +37,7 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
 def _inventory(engine: str) -> dict[str, Any]:
     packages = ["torch", "transformers", "timm", "tokenizers"]
     if engine == "vllm":
-        packages.extend(["vllm", "datasets"])
+        packages.append("vllm")
     return {
         "engine": engine,
         "python": platform.python_version(),
@@ -75,7 +75,7 @@ def _vllm_ppl(
         dtype="bfloat16",
         enforce_eager=True,
         gpu_memory_utilization=0.7,
-        max_model_len=4096,
+        max_model_len=2048,
         max_num_seqs=1,
         mm_device_do_normalize=False,
         trust_remote_code=False,
@@ -158,7 +158,7 @@ def _hf_ppl(
             return_tensors="pt",
         )
         inputs.pop("labels", None)
-        inputs = inputs.to("cuda")
+        inputs = inputs.to("cuda", dtype=torch.bfloat16)
         input_ids = inputs["input_ids"]
         labels = input_ids.masked_fill(input_ids == IMAGE_TOKEN_ID, -100)
         outputs = model(**inputs, labels=labels)
