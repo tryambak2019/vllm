@@ -1,0 +1,265 @@
+name: Build OpenVLA Step 1 validation image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - issue-72871-openvla-device-normalize
+    paths:
+      - .github/workflows/openvla-step1-image.yml
+      - docker/Dockerfile
+      - CMakeLists.txt
+      - cmake/**
+      - csrc/**
+      - pyproject.toml
+      - requirements/**
+      - rust/**
+      - setup.py
+      - tools/**
+      - validation/openvla_step1/**
+      - vllm/**
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: openvla-step1-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-openvla-step1
+  PRECOMPILED_COMMIT: cde8b75cbcdb2f8b434468b9b739845c24c6863a
+  MODEL_REVISION: 47a0ec7fc4ec123775a391911046cf33cf9ed83f
+  DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the precompiled-extension boundary
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$PRECOMPILED_COMMIT" HEAD
+          changed="$(git diff --name-only "$PRECOMPILED_COMMIT"..HEAD -- \
+            CMakeLists.txt cmake csrc rust)"
+          if [[ -n "$changed" ]]; then
+            echo "Native sources changed after $PRECOMPILED_COMMIT" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Each pushed stage and mode=max registry cache is a recovery point for
+      # later builds; GitHub-hosted runners can therefore be discarded safely.
+      - name: Checkpoint dependency foundation
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-base
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after base checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint current-source wheel
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after wheel checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint vLLM runtime
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: vllm-base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-runtime-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-runtime,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            VLLM_BUILD_COMMIT=${{ github.sha }}
+            VLLM_BUILD_PIPELINE=github-actions
+            VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:stage-runtime-${{ github.sha }}
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk before validation overlay
+        run: docker buildx prune --all --force
+
+      - name: Build and push validation image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: validation/openvla_step1/Dockerfile
+          target: openvla-step1
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:step1-dev
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-validation
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-validation,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_RUNTIME_IMAGE=${{ env.IMAGE_NAME }}:stage-runtime-${{ github.sha }}
+            VLLM_VALIDATION_COMMIT=${{ github.sha }}
+            VLLM_VALIDATION_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"${manifest}")"
+          if [[ -z "$runnable_digest" ]]; then
+            runnable_digest="$INDEX_DIGEST"
+          fi
+          [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the CPU-visible payload
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /usr/bin/python3 \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
+          import json, os
+          import datasets, timm, torch, transformers, vllm
+          assert os.environ["VLLM_VALIDATION_COMMIT"]
+          print(json.dumps({
+              "datasets": datasets.__version__,
+              "timm": timm.__version__,
+              "torch": torch.__version__,
+              "transformers": transformers.__version__,
+              "vllm": vllm.__version__,
+          }, sort_keys=True))
+          ' > runtime-inventory.json
+          docker run --rm --entrypoint /opt/openvla-reference/bin/python \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
+          import json, timm, torch, transformers
+          assert transformers.__version__ == "4.40.1"
+          print(json.dumps({
+              "timm": timm.__version__,
+              "torch": torch.__version__,
+              "transformers": transformers.__version__,
+          }, sort_keys=True))
+          ' > reference-inventory.json
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg source_sha "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg precompiled_commit "$PRECOMPILED_COMMIT" \
+            --arg model_revision "$MODEL_REVISION" \
+            --arg dataset_revision "$DATASET_REVISION" \
+            --arg runtime_lock_sha256 "$(sha256sum validation/openvla_step1/runtime-requirements.txt | cut -d " " -f1)" \
+            --arg reference_lock_sha256 "$(sha256sum validation/openvla_step1/reference-requirements.txt | cut -d " " -f1)" \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile runtime runtime-inventory.json \
+            --slurpfile reference reference-inventory.json \
+            '{
+              source_sha: $source_sha,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              precompiled_extension_commit: $precompiled_commit,
+              cuda_architecture: "8.9",
+              model_revision: $model_revision,
+              dataset_revision: $dataset_revision,
+              runtime_lock_sha256: $runtime_lock_sha256,
+              reference_lock_sha256: $reference_lock_sha256,
+              workflow_url: $workflow_url,
+              runtime: $runtime[0],
+              reference: $reference[0]
+            }' > image-provenance.json
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### OpenVLA Step 1 image
+
+          \`${IMAGE_NAME}@${RUNNABLE_DIGEST}\`
+          EOF
+
+      - name: Upload image provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openvla-step1-image-${{ github.sha }}
+          path: |
+            image-provenance.json
+            runtime-inventory.json
+            reference-inventory.json
+          if-no-files-found: error
+          retention-days: 30
