@@ -10,7 +10,10 @@ USER root
 
 COPY validation/openvla_step1/vllm-requirements.txt /tmp/openvla-vllm.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
-    uv pip install --system --no-deps --require-hashes -r /tmp/openvla-vllm.txt
+    uv pip install --target /opt/openvla-vllm-extra --no-deps \
+        --require-hashes -r /tmp/openvla-vllm.txt
+
+ENV PYTHONPATH=/opt/openvla-vllm-extra
 
 # Dataset tooling is needed only by the CPU staging function. Keep it isolated
 # so validation dependencies cannot replace the tested vLLM CUDA stack.
