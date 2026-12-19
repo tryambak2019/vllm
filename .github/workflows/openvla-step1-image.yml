@@ -195,7 +195,6 @@ jobs:
           import timm, torch, transformers, vllm
           assert os.environ["VLLM_VALIDATION_COMMIT"]
           print(json.dumps({
-              "datasets": datasets.__version__,
               "timm": timm.__version__,
               "torch": torch.__version__,
               "transformers": transformers.__version__,
