@@ -4,13 +4,10 @@
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Any
 
 from datasets import load_dataset
-
-from vllm.transformers_utils.repo_utils import hf_api
 
 MODEL_ID = "openvla/openvla-7b"
 MODEL_REVISION = "47a0ec7fc4ec123775a391911046cf33cf9ed83f"
@@ -40,20 +37,7 @@ def _prompt(question: str) -> str:
 
 
 def main() -> None:
-    os.environ.pop("HF_HUB_OFFLINE", None)
-    os.environ.pop("TRANSFORMERS_OFFLINE", None)
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     snapshot = DATASET_DIR / "snapshot"
-    snapshot.mkdir(parents=True, exist_ok=True)
-    hf_api().snapshot_download(
-        repo_id=MODEL_ID, revision=MODEL_REVISION, local_dir=MODEL_DIR
-    )
-    hf_api().snapshot_download(
-        repo_id=DATASET_ID,
-        repo_type="dataset",
-        revision=DATASET_REVISION,
-        local_dir=snapshot,
-    )
     parquet_files = sorted(str(path) for path in snapshot.rglob("*.parquet"))
     if not parquet_files:
         raise RuntimeError("pinned dataset snapshot contains no parquet files")

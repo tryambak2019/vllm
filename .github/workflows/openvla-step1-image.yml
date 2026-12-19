@@ -192,7 +192,7 @@ jobs:
           docker run --rm --entrypoint /usr/bin/python3 \
             "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
           import json, os
-          import datasets, timm, torch, transformers, vllm
+          import timm, torch, transformers, vllm
           assert os.environ["VLLM_VALIDATION_COMMIT"]
           print(json.dumps({
               "datasets": datasets.__version__,
@@ -202,6 +202,11 @@ jobs:
               "vllm": vllm.__version__,
           }, sort_keys=True))
           ' > runtime-inventory.json
+          docker run --rm --entrypoint /opt/openvla-stage/bin/python \
+            "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
+          import datasets
+          print(datasets.__version__)
+          ' > stage-inventory.txt
           docker run --rm --entrypoint /opt/openvla-reference/bin/python \
             "${IMAGE_NAME}@${RUNNABLE_DIGEST}" -c '
           import json, timm, torch, transformers
@@ -228,6 +233,7 @@ jobs:
             --arg model_revision "$MODEL_REVISION" \
             --arg dataset_revision "$DATASET_REVISION" \
             --arg runtime_lock_sha256 "$(sha256sum validation/openvla_step1/runtime-requirements.txt | cut -d " " -f1)" \
+            --arg vllm_lock_sha256 "$(sha256sum validation/openvla_step1/vllm-requirements.txt | cut -d " " -f1)" \
             --arg reference_lock_sha256 "$(sha256sum validation/openvla_step1/reference-requirements.txt | cut -d " " -f1)" \
             --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --slurpfile runtime runtime-inventory.json \
@@ -242,6 +248,7 @@ jobs:
               model_revision: $model_revision,
               dataset_revision: $dataset_revision,
               runtime_lock_sha256: $runtime_lock_sha256,
+              vllm_lock_sha256: $vllm_lock_sha256,
               reference_lock_sha256: $reference_lock_sha256,
               workflow_url: $workflow_url,
               runtime: $runtime[0],
@@ -261,5 +268,6 @@ jobs:
             image-provenance.json
             runtime-inventory.json
             reference-inventory.json
+            stage-inventory.txt
           if-no-files-found: error
           retention-days: 30

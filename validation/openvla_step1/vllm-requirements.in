@@ -1,0 +1,2 @@
+# OpenVLA's vision tower imports timm; its dependencies are in the vLLM image.
+timm==1.0.30

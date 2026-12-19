@@ -108,13 +108,19 @@ def stage_inputs() -> dict[str, Any]:
     ):
         return {"model": expected_model, "dataset": expected_data, "cached": True}
 
+    subprocess.run(
+        ["/usr/bin/python3", "/opt/openvla-step1/download_inputs.py"],
+        check=True,
+        env=_subprocess_env(offline=False),
+        timeout=100 * 60,
+    )
     output = subprocess.run(
-        ["/usr/bin/python3", "/opt/openvla-step1/stage_inputs.py"],
+        ["/opt/openvla-stage/bin/python", "/opt/openvla-step1/stage_inputs.py"],
         check=True,
         capture_output=True,
         env=_subprocess_env(offline=False),
         text=True,
-        timeout=110 * 60,
+        timeout=10 * 60,
     )
     result = json.loads(output.stdout.splitlines()[-1])
     model_volume.commit()
