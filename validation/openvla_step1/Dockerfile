@@ -19,7 +19,8 @@ COPY validation/openvla_step1/runtime-requirements.txt /tmp/openvla-stage.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     uv python install 3.14.11 \
     && uv venv /opt/openvla-stage --python 3.14.11 \
-    && uv pip install --python /opt/openvla-stage/bin/python \
+    && env -u UV_OVERRIDE uv pip install \
+        --python /opt/openvla-stage/bin/python \
         --require-hashes -r /tmp/openvla-stage.txt
 
 # Isolate OpenVLA's published Transformers 4.40 reference stack from vLLM's
@@ -28,7 +29,8 @@ COPY validation/openvla_step1/reference-requirements.txt /tmp/openvla-reference.
 RUN --mount=type=cache,target=/opt/uv/cache \
     uv python install 3.11.9 \
     && uv venv /opt/openvla-reference --python 3.11.9 \
-    && uv pip install --python /opt/openvla-reference/bin/python \
+    && env -u UV_OVERRIDE uv pip install \
+        --python /opt/openvla-reference/bin/python \
         --require-hashes -r /tmp/openvla-reference.txt
 
 COPY validation/openvla_step1 /opt/openvla-step1
