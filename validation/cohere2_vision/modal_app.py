@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Stage pinned inputs and run the exact Cohere2 Vision PPL test on Modal."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+import traceback
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import modal
+import regex as re
+
+APP_NAME = "vllm-cohere2-vision-validation"
+MODEL_ID = "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration"
+MODEL_REVISION = "ca5be3c9df07de3d3df3b5b016e11ee5f03e3591"
+DATASET_ID = "lmms-lab-encoder/llava-bench-in-the-wild"
+DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
+PRODUCT_COMMIT = "0bcfa4f2d33ef6cced8fb37ae3bf58ade6924f96"
+TEST_PATH = "tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py"
+CACHE_MOUNT = Path("/root/.cache/huggingface")
+RESULTS_MOUNT = Path("/results")
+MAX_LOG_BYTES = 20 * 1024 * 1024
+PYTEST_TIMEOUT_SECONDS = 50 * 60
+
+try:
+    REGISTRY_IMAGE = os.environ["VLLM_IMAGE"]
+except KeyError as error:
+    raise RuntimeError(
+        "VLLM_IMAGE must be an immutable @sha256 registry reference"
+    ) from error
+if "@sha256:" not in REGISTRY_IMAGE:
+    raise ValueError("VLLM_IMAGE must be an immutable @sha256 registry reference")
+
+image = modal.Image.from_registry(
+    REGISTRY_IMAGE,
+    setup_dockerfile_commands=["ENTRYPOINT []", "CMD []"],
+    platform="linux/amd64",
+)
+cache_volume = modal.Volume.from_name(
+    "vllm-cohere2-vision-hf-cache", create_if_missing=True, version=2
+)
+results_volume = modal.Volume.from_name(
+    "vllm-cohere2-vision-results", create_if_missing=True, version=2
+)
+app = modal.App(APP_NAME)
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    temporary.replace(path)
+
+
+def _subprocess_env(*, offline: bool) -> dict[str, str]:
+    sensitive = (
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "AUTHORIZATION",
+        "API_KEY",
+        "ACCESS_KEY",
+    )
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not any(fragment in key.upper() for fragment in sensitive)
+    }
+    env["HF_HOME"] = str(CACHE_MOUNT)
+    if offline:
+        env.update(
+            {
+                "HF_DATASETS_OFFLINE": "1",
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+            }
+        )
+    else:
+        for key in (
+            "HF_DATASETS_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ):
+            env.pop(key, None)
+    return env
+
+
+def _redact(text: str) -> str:
+    if re.search(
+        r"(?i)(authorization|api[_-]?key|hf_token|password|secret|token)\s*[=:]",
+        text,
+    ):
+        return "[REDACTED]\n" if text.endswith("\n") else "[REDACTED]"
+    return re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", text)
+
+
+def _run_logged(command: list[str], log_path: Path) -> dict[str, Any]:
+    started = time.monotonic()
+    env = _subprocess_env(offline=True)
+    env.update(
+        {
+            "PYTHONUNBUFFERED": "1",
+            "TOKENIZERS_PARALLELISM": "false",
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        }
+    )
+    process = subprocess.Popen(
+        command,
+        cwd="/vllm-workspace",
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        text=True,
+        errors="replace",
+        bufsize=1,
+    )
+    state: dict[str, Any] = {"written": 0, "truncated": False, "tail": []}
+
+    def drain() -> None:
+        assert process.stdout is not None
+        with log_path.open("w") as log:
+            for raw_line in process.stdout:
+                line = _redact(raw_line)
+                state["tail"] = (state["tail"] + [line.rstrip()])[-80:]
+                encoded = line.encode(errors="replace")
+                if state["written"] + len(encoded) <= MAX_LOG_BYTES:
+                    log.write(line)
+                    state["written"] += len(encoded)
+                else:
+                    state["truncated"] = True
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        returncode = process.wait(timeout=PYTEST_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        os.killpg(process.pid, signal.SIGKILL)
+        returncode = process.wait()
+    reader.join(timeout=30)
+    return {
+        "command": command,
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "elapsed_seconds": time.monotonic() - started,
+        "log": log_path.name,
+        "log_bytes": state["written"],
+        "log_truncated": state["truncated"],
+        "log_tail": state["tail"],
+    }
+
+
+def _classify(result: dict[str, Any]) -> str:
+    text = "\n".join(result.get("log_tail", [])).lower()
+    if "out of memory" in text or "cuda oom" in text:
+        return "gpu_out_of_memory"
+    if "no space left" in text:
+        return "storage_exhausted"
+    if result.get("timed_out"):
+        return "timeout"
+    if "assert abs(differ) < tol" in text:
+        return "ppl_mismatch"
+    if (
+        "offline" in text
+        or "couldn't reach" in text
+        or "not found in the cached" in text
+    ):
+        return "staged_input_missing"
+    return "test_execution_error"
+
+
+def _ppl_report(log_path: Path) -> list[dict[str, Any]]:
+    reports: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for line in log_path.read_text(errors="replace").splitlines():
+        if line.startswith("mm_device_do_normalize:"):
+            current = {"mm_device_do_normalize": line.rsplit(" ", 1)[-1] == "True"}
+        elif current and line.startswith("VLLM:"):
+            current["vllm"] = float(line.rsplit(" ", 1)[-1])
+        elif current and line.startswith("Transformers:"):
+            current["transformers"] = float(line.rsplit(" ", 1)[-1])
+        elif current and line.startswith("Difference (%):"):
+            current["relative_difference_percent"] = float(line.rsplit(" ", 1)[-1])
+            reports.append(current)
+            current = {}
+    return reports
+
+
+@app.function(
+    image=image,
+    volumes={CACHE_MOUNT: cache_volume},
+    timeout=2 * 60 * 60,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+)
+def stage_inputs() -> dict[str, Any]:
+    """Populate a private cache from immutable public revisions without a GPU."""
+    command = [
+        "python3",
+        "-c",
+        (
+            "from datasets import load_dataset; "
+            "from huggingface_hub import snapshot_download; "
+            f"snapshot_download({MODEL_ID!r}, revision={MODEL_REVISION!r}); "
+            f"d=load_dataset({DATASET_ID!r}, revision={DATASET_REVISION!r}, "
+            "split='train'); assert len(d) == 60; print(len(d))"
+        ),
+    ]
+    output = subprocess.run(
+        command,
+        check=True,
+        capture_output=True,
+        env=_subprocess_env(offline=False),
+        text=True,
+        timeout=100 * 60,
+    )
+    # Prove the exact test's unpinned dataset call resolves from this pinned
+    # cache while offline; otherwise the later network-blocked GPU run fails.
+    subprocess.run(
+        [
+            "python3",
+            "-c",
+            (
+                "from datasets import load_dataset; "
+                f"d=load_dataset({DATASET_ID!r}, split='train'); "
+                "assert len(d) == 60"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        env=_subprocess_env(offline=True),
+        text=True,
+        timeout=10 * 60,
+    )
+    marker = {
+        "model": {"repo_id": MODEL_ID, "revision": MODEL_REVISION},
+        "dataset": {
+            "repo_id": DATASET_ID,
+            "revision": DATASET_REVISION,
+            "samples": 60,
+        },
+    }
+    _write_json(CACHE_MOUNT / ".cohere2-vision-inputs.json", marker)
+    cache_volume.commit()
+    return {**marker, "stage_output": _redact(output.stdout.strip())}
+
+
+@app.function(
+    image=image,
+    volumes={CACHE_MOUNT: cache_volume, RESULTS_MOUNT: results_volume},
+    timeout=60 * 60,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    block_network=True,
+)
+def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
+    """Run both committed normalization parameters and persist bounded evidence."""
+    marker_path = CACHE_MOUNT / ".cohere2-vision-inputs.json"
+    if not marker_path.exists():
+        raise RuntimeError("pinned inputs are not staged")
+    marker = json.loads(marker_path.read_text())
+    if (
+        marker["model"]["revision"] != MODEL_REVISION
+        or marker["dataset"]["revision"] != DATASET_REVISION
+    ):
+        raise RuntimeError("staged input revisions do not match the harness")
+
+    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    run_dir = RESULTS_MOUNT / run_id
+    run_dir.mkdir(parents=True)
+    log_path = run_dir / "pytest.log"
+    command = ["python3", "-m", "pytest", "-v", "-s", TEST_PATH]
+    summary: dict[str, Any] = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "status": "error",
+        "image": REGISTRY_IMAGE,
+        "product_commit": PRODUCT_COMMIT,
+        "model": marker["model"],
+        "dataset": marker["dataset"],
+        "gpu_requested": gpu_name,
+        "test": TEST_PATH,
+    }
+    result: dict[str, Any] = {}
+    try:
+        gpu_inventory = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,uuid,memory.total,driver_version",
+                "--format=csv,noheader",
+            ],
+            text=True,
+            timeout=30,
+        ).strip()
+        runtime = {
+            "cuda": subprocess.check_output(
+                ["python3", "-c", "import torch; print(torch.version.cuda)"],
+                text=True,
+            ).strip(),
+            "packages": {
+                name: importlib.metadata.version(name)
+                for name in (
+                    "datasets",
+                    "pytest",
+                    "torch",
+                    "transformers",
+                    "vllm",
+                )
+            },
+        }
+        _write_json(
+            run_dir / "config.json",
+            {
+                **summary,
+                "command": command,
+                "gpu_inventory": gpu_inventory,
+                "runtime": runtime,
+            },
+        )
+        result = _run_logged(command, log_path)
+        reports = _ppl_report(log_path)
+        status = "pass" if result["returncode"] == 0 else "error"
+        summary.update({"status": status, "result": result, "ppl_reports": reports})
+        if result["returncode"] != 0:
+            _write_json(
+                run_dir / "rca.json",
+                {
+                    "classification": _classify(result),
+                    "authoritative_returncode": result["returncode"],
+                    "log_tail": result["log_tail"],
+                    "next_checks": [
+                        "confirm staged model and dataset revisions",
+                        "compare flag-on and flag-off token counts and PPL",
+                        (
+                            "compare processor normalization immediately before "
+                            "the vision encoder"
+                        ),
+                    ],
+                },
+            )
+    except BaseException as error:
+        summary.update(
+            {
+                "status": "error",
+                "error_type": type(error).__name__,
+                "error": _redact(str(error)),
+            }
+        )
+        _write_json(
+            run_dir / "rca.json",
+            {
+                "classification": _classify(result),
+                "error_type": type(error).__name__,
+                "error": _redact(str(error)),
+                "traceback": _redact(traceback.format_exc()),
+            },
+        )
+    finally:
+        _write_json(run_dir / "summary.json", summary)
+        _write_json(RESULTS_MOUNT / "latest.json", {"run_id": run_id})
+        results_volume.commit()
+    return summary
+
+
+@app.local_entrypoint()
+def stage() -> None:
+    print(json.dumps(stage_inputs.remote(), indent=2, sort_keys=True))
+
+
+@app.local_entrypoint()
+def main(gpu: str = "L4") -> None:
+    if gpu != "L4":
+        raise ValueError("Cohere2 Vision validation is budgeted for exactly one L4")
+    result = run_exact_pytest.with_options(gpu=gpu).remote(gpu)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    if result["status"] != "pass":
+        raise RuntimeError(f"validation status is {result['status']}")
