@@ -23,7 +23,7 @@ MODEL_ID = "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration"
 MODEL_REVISION = "ca5be3c9df07de3d3df3b5b016e11ee5f03e3591"
 DATASET_ID = "lmms-lab-encoder/llava-bench-in-the-wild"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
-PRODUCT_COMMIT = "bb1ceacea2a57616cbd1a119a3b14d7db0c27b78"
+PRODUCT_COMMIT = "1c7255ea8c736fc6f874d88d2a53231c0006d4fc"
 TEST_PATH = "tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py"
 TEST_PYTHON = "/usr/bin/python3"
 CACHE_MOUNT = Path("/root/.cache/huggingface")
@@ -291,6 +291,9 @@ def stage_inputs() -> dict[str, Any]:
             "-c",
             (
                 "from datasets import load_dataset; "
+                "from transformers import AutoConfig; "
+                f"AutoConfig.from_pretrained({MODEL_ID!r}, "
+                f"revision={MODEL_REVISION!r}); "
                 f"d=load_dataset({DATASET_ID!r}, split='train'); "
                 "assert len(d) == 60"
             ),
