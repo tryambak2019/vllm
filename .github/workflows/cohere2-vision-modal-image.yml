@@ -1,0 +1,100 @@
+name: Cohere2 Vision Modal image
+
+on:
+  push:
+    branches:
+      - issue-72871-cohere2-vision-modal-harness
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision
+  DEPS_CACHE: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision:cache-deps
+  TEST_CACHE: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision:cache-test
+
+jobs:
+  dependencies:
+    if: github.repository == 'tryambak2019/vllm'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Cache test dependencies
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: test-deps
+          platforms: linux/amd64
+          cache-from: type=registry,ref=${{ env.DEPS_CACHE }}
+          cache-to: type=registry,ref=${{ env.DEPS_CACHE }},mode=max
+
+  image:
+    needs: dependencies
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.ref.outputs.value }}
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and publish test image
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: test
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.DEPS_CACHE }}
+            type=registry,ref=${{ env.TEST_CACHE }}
+          cache-to: type=registry,ref=${{ env.TEST_CACHE }},mode=max
+      - id: ref
+        name: Record immutable image reference
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}:${{ github.sha }}
+        run: echo "value=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+
+  modal-image:
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Import image into Modal
+        env:
+          IMAGE_REF: ${{ needs.image.outputs.ref }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          if [[ -z "${MODAL_TOKEN_ID}" || -z "${MODAL_TOKEN_SECRET}" ]]; then
+            echo "::notice::Modal credentials are not configured; image import skipped."
+            exit 0
+          fi
+          uvx --from modal==1.7.1 modal image pull "${IMAGE_REF}" \
+            --name "cohere2-vision:${GITHUB_SHA}" \
+            --registry-secret ghcr-vllm-pull
+
