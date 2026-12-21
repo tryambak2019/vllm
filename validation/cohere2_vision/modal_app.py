@@ -23,13 +23,16 @@ MODEL_ID = "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration"
 MODEL_REVISION = "ca5be3c9df07de3d3df3b5b016e11ee5f03e3591"
 DATASET_ID = "lmms-lab-encoder/llava-bench-in-the-wild"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
-PRODUCT_COMMIT = "1c7255ea8c736fc6f874d88d2a53231c0006d4fc"
+PRODUCT_COMMIT = "731fee0e0ee29f3983bedf8c6bc69c7119336d17"
 TEST_PATH = "tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py"
 TEST_PYTHON = "/usr/bin/python3"
 CACHE_MOUNT = Path("/root/.cache/huggingface")
 RESULTS_MOUNT = Path("/results")
 MAX_LOG_BYTES = 20 * 1024 * 1024
 PYTEST_TIMEOUT_SECONDS = 50 * 60
+EXPECTED_CUDA_VERSION = "13.2"
+EXPECTED_GPU_CAPABILITY = [8, 9]
+MIN_GPU_MEMORY_BYTES = 22 * 1024**3
 
 try:
     REGISTRY_IMAGE = os.environ["VLLM_IMAGE"]
@@ -250,6 +253,36 @@ def _runtime_inventory() -> dict[str, Any]:
     return json.loads(output)
 
 
+def _gpu_compatibility() -> dict[str, Any]:
+    output = subprocess.check_output(
+        [
+            TEST_PYTHON,
+            "-c",
+            (
+                "import json, torch; "
+                "assert torch.cuda.is_available(); "
+                "p=torch.cuda.get_device_properties(0); "
+                "capability=list(torch.cuda.get_device_capability(0)); "
+                "print(json.dumps({'capability': capability, "
+                "'cuda': torch.version.cuda, 'memory_bytes': p.total_memory, "
+                "'name': p.name}))"
+            ),
+        ],
+        env=_subprocess_env(offline=True),
+        text=True,
+        timeout=30,
+    )
+    compatibility = json.loads(output)
+    if (
+        "L4" not in compatibility["name"]
+        or compatibility["capability"] != EXPECTED_GPU_CAPABILITY
+        or compatibility["cuda"] != EXPECTED_CUDA_VERSION
+        or compatibility["memory_bytes"] < MIN_GPU_MEMORY_BYTES
+    ):
+        raise RuntimeError(f"incompatible GPU runtime: {compatibility}")
+    return compatibility
+
+
 @app.function(
     image=image,
     volumes={CACHE_MOUNT: cache_volume},
@@ -291,9 +324,15 @@ def stage_inputs() -> dict[str, Any]:
             "-c",
             (
                 "from datasets import load_dataset; "
-                "from transformers import AutoConfig; "
-                f"AutoConfig.from_pretrained({MODEL_ID!r}, "
-                f"revision={MODEL_REVISION!r}); "
+                "from transformers import (AutoConfig, AutoModelForImageTextToText, "
+                "AutoProcessor, AutoTokenizer); "
+                f"kw={{'revision': {MODEL_REVISION!r}, 'local_files_only': True}}; "
+                f"c=AutoConfig.from_pretrained({MODEL_ID!r}, **kw); "
+                f"t=AutoTokenizer.from_pretrained({MODEL_ID!r}, **kw); "
+                f"p=AutoProcessor.from_pretrained({MODEL_ID!r}, **kw); "
+                f"m=AutoModelForImageTextToText.from_pretrained({MODEL_ID!r}, **kw); "
+                "assert t.name_or_path and p.tokenizer; "
+                "assert m.config.model_type == c.model_type; "
                 f"d=load_dataset({DATASET_ID!r}, split='train'); "
                 "assert len(d) == 60"
             ),
@@ -325,6 +364,7 @@ def stage_inputs() -> dict[str, Any]:
             "revision": DATASET_REVISION,
             "samples": 60,
         },
+        "artifact_closure": ["config", "model", "processor", "tokenizer"],
     }
     _write_json(CACHE_MOUNT / ".cohere2-vision-inputs.json", marker)
     cache_volume.commit()
@@ -386,11 +426,13 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
             timeout=30,
         ).strip()
         runtime = _runtime_inventory()
+        gpu_compatibility = _gpu_compatibility()
         _write_json(
             run_dir / "config.json",
             {
                 **summary,
                 "command": command,
+                "gpu_compatibility": gpu_compatibility,
                 "gpu_inventory": gpu_inventory,
                 "runtime": runtime,
             },

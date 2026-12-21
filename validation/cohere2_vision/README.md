@@ -1,7 +1,7 @@
 # Cohere2 Vision GPU validation harness
 
 This fork-only harness validates product commit
-`1c7255ea8c736fc6f874d88d2a53231c0006d4fc`. It does not belong in the
+`731fee0e0ee29f3983bedf8c6bc69c7119336d17`. It does not belong in the
 upstream product PR.
 
 ## Grounded configuration
@@ -16,6 +16,15 @@ upstream product PR.
   of the Hugging Face reference. The pytest return code is authoritative.
 - Runtime: one Modal L4, CUDA architecture 8.9, one sequence at a time, 70%
   GPU-memory utilization, and `max_model_len=1280`, as set by the committed test.
+- CPU staging loads config, model weights, processor, and tokenizer from the
+  pinned commit with networking disabled. It also resolves all 60 dataset rows.
+- GPU startup requires an NVIDIA L4, CUDA 13.2, compute capability 8.9, and at
+  least 22 GiB of device memory before pytest starts.
+
+These constraints follow the
+[Transformers offline-loading contract](https://huggingface.co/docs/transformers/main/installation#offline-mode),
+[Modal CUDA guidance](https://modal.com/docs/guide/cuda), and
+[NVIDIA L4 specification](https://www.nvidia.com/en-us/data-center/l4/).
 
 GitHub Actions builds `base`, `build`, `test-deps`, and `test` checkpoints with
 separate registry caches. The product checkout is pinned independently of this
