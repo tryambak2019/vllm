@@ -23,7 +23,7 @@ MODEL_ID = "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration"
 MODEL_REVISION = "ca5be3c9df07de3d3df3b5b016e11ee5f03e3591"
 DATASET_ID = "lmms-lab-encoder/llava-bench-in-the-wild"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
-PRODUCT_COMMIT = "0e6bb31c62a42737e76f4c282a5fcc7187dc98c6"
+PRODUCT_COMMIT = "bb1ceacea2a57616cbd1a119a3b14d7db0c27b78"
 TEST_PATH = "tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py"
 TEST_PYTHON = "/usr/bin/python3"
 CACHE_MOUNT = Path("/root/.cache/huggingface")
@@ -193,13 +193,25 @@ def _classify(result: dict[str, Any]) -> str:
         return "timeout"
     if "assert abs(differ) < tol" in text:
         return "ppl_mismatch"
-    if (
-        "offline" in text
-        or "couldn't reach" in text
-        or "not found in the cached" in text
-    ):
+    if "maximum context length" in text and "exceeds this limit" in text:
+        return "prompt_too_long"
+    if "couldn't reach" in text or "not found in the cached" in text:
         return "staged_input_missing"
     return "test_execution_error"
+
+
+def _next_checks(classification: str) -> list[str]:
+    if classification == "prompt_too_long":
+        return [
+            "measure processed prompt lengths against the model context limit",
+            "use a compatible checkpoint or an explicit synthetic config override",
+            "do not truncate through an expanded multimodal span",
+        ]
+    return [
+        "confirm staged model and dataset revisions",
+        "compare flag-on and flag-off token counts and PPL",
+        "compare processor normalization immediately before the vision encoder",
+    ]
 
 
 def _ppl_report(log_path: Path) -> list[dict[str, Any]]:
@@ -385,20 +397,14 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
         status = "pass" if result["returncode"] == 0 else "error"
         summary.update({"status": status, "result": result, "ppl_reports": reports})
         if result["returncode"] != 0:
+            classification = _classify(result)
             _write_json(
                 run_dir / "rca.json",
                 {
-                    "classification": _classify(result),
+                    "classification": classification,
                     "authoritative_returncode": result["returncode"],
                     "log_tail": result["log_tail"],
-                    "next_checks": [
-                        "confirm staged model and dataset revisions",
-                        "compare flag-on and flag-off token counts and PPL",
-                        (
-                            "compare processor normalization immediately before "
-                            "the vision encoder"
-                        ),
-                    ],
+                    "next_checks": _next_checks(classification),
                 },
             )
     except BaseException as error:

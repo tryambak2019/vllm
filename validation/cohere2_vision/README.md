@@ -1,7 +1,7 @@
 # Cohere2 Vision GPU validation harness
 
 This fork-only harness validates product commit
-`0e6bb31c62a42737e76f4c282a5fcc7187dc98c6`. It does not belong in the
+`bb1ceacea2a57616cbd1a119a3b14d7db0c27b78`. It does not belong in the
 upstream product PR.
 
 ## Grounded configuration
@@ -15,7 +15,7 @@ upstream product PR.
 - Acceptance: each vLLM PPL must be within the committed 1% relative tolerance
   of the Hugging Face reference. The pytest return code is authoritative.
 - Runtime: one Modal L4, CUDA architecture 8.9, one sequence at a time, 70%
-  GPU-memory utilization, and `max_model_len=512`, as set by the committed test.
+  GPU-memory utilization, and `max_model_len=1280`, as set by the committed test.
 
 GitHub Actions builds `base`, `build`, `test-deps`, and `test` checkpoints with
 separate registry caches. The product checkout is pinned independently of this
