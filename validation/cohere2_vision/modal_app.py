@@ -45,7 +45,7 @@ image = modal.Image.from_registry(
     setup_dockerfile_commands=["ENTRYPOINT []", "CMD []"],
     add_python="3.14",
     platform="linux/amd64",
-)
+).env({"VLLM_IMAGE": REGISTRY_IMAGE})
 cache_volume = modal.Volume.from_name(
     "vllm-cohere2-vision-hf-cache", create_if_missing=True, version=2
 )
