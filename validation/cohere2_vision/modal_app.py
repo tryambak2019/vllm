@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
 import signal
@@ -220,6 +219,25 @@ def _ppl_report(log_path: Path) -> list[dict[str, Any]]:
     return reports
 
 
+def _runtime_inventory() -> dict[str, Any]:
+    output = subprocess.check_output(
+        [
+            TEST_PYTHON,
+            "-c",
+            (
+                "import importlib.metadata, json, torch; "
+                "print(json.dumps({'cuda': torch.version.cuda, 'packages': {"
+                "name: importlib.metadata.version(name) for name in "
+                "('datasets', 'pytest', 'torch', 'transformers', 'vllm')}}))"
+            ),
+        ],
+        env=_subprocess_env(offline=True),
+        text=True,
+        timeout=30,
+    )
+    return json.loads(output)
+
+
 @app.function(
     image=image,
     volumes={CACHE_MOUNT: cache_volume},
@@ -271,6 +289,20 @@ def stage_inputs() -> dict[str, Any]:
         text=True,
         timeout=10 * 60,
     )
+    collection = subprocess.run(
+        [TEST_PYTHON, "-m", "pytest", "--collect-only", "-q", TEST_PATH],
+        check=False,
+        capture_output=True,
+        cwd="/vllm-workspace",
+        env=_subprocess_env(offline=True),
+        text=True,
+        timeout=10 * 60,
+    )
+    if collection.returncode or "2 tests collected" not in collection.stdout:
+        detail = _redact((collection.stdout + collection.stderr)[-4000:])
+        raise RuntimeError(
+            f"offline pytest collection failed ({collection.returncode}):\n{detail}"
+        )
     marker = {
         "model": {"repo_id": MODEL_ID, "revision": MODEL_REVISION},
         "dataset": {
@@ -281,7 +313,12 @@ def stage_inputs() -> dict[str, Any]:
     }
     _write_json(CACHE_MOUNT / ".cohere2-vision-inputs.json", marker)
     cache_volume.commit()
-    return {**marker, "stage_output": _redact(output.stdout.strip())}
+    return {
+        **marker,
+        "pytest_collection": "2 tests collected",
+        "runtime": _runtime_inventory(),
+        "stage_output": _redact(output.stdout.strip()),
+    }
 
 
 @app.function(
@@ -333,22 +370,7 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
             text=True,
             timeout=30,
         ).strip()
-        runtime = {
-            "cuda": subprocess.check_output(
-                [TEST_PYTHON, "-c", "import torch; print(torch.version.cuda)"],
-                text=True,
-            ).strip(),
-            "packages": {
-                name: importlib.metadata.version(name)
-                for name in (
-                    "datasets",
-                    "pytest",
-                    "torch",
-                    "transformers",
-                    "vllm",
-                )
-            },
-        }
+        runtime = _runtime_inventory()
         _write_json(
             run_dir / "config.json",
             {
