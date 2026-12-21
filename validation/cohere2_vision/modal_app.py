@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import modal
-import regex as re
 
 APP_NAME = "vllm-cohere2-vision-validation"
 MODEL_ID = "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration"
@@ -96,12 +95,33 @@ def _subprocess_env(*, offline: bool) -> dict[str, str]:
 
 
 def _redact(text: str) -> str:
-    if re.search(
-        r"(?i)(authorization|api[_-]?key|hf_token|password|secret|token)\s*[=:]",
-        text,
-    ):
-        return "[REDACTED]\n" if text.endswith("\n") else "[REDACTED]"
-    return re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", text)
+    sensitive = ("authorization", "api_key", "hf_token", "password", "secret", "token")
+    lowered = text.lower()
+    for fragment in sensitive:
+        offset = 0
+        while (start := lowered.find(fragment, offset)) >= 0:
+            end = start + len(fragment)
+            if end < len(text) and text[end] in "=: ":
+                return "[REDACTED]\n" if text.endswith("\n") else "[REDACTED]"
+            offset = end
+    for scheme in ("https://", "http://"):
+        offset = 0
+        while (url_start := text.find(scheme, offset)) >= 0:
+            query_start = text.find("?", url_start)
+            url_end = min(
+                (
+                    end
+                    for end in (text.find(" ", url_start), text.find("\n", url_start))
+                    if end >= 0
+                ),
+                default=len(text),
+            )
+            if query_start < 0 or query_start >= url_end:
+                offset = url_end
+                continue
+            text = text[:query_start] + "?[REDACTED]" + text[url_end:]
+            offset = query_start + len("?[REDACTED]")
+    return text
 
 
 def _run_logged(command: list[str], log_path: Path) -> dict[str, Any]:
