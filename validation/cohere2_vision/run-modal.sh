@@ -32,7 +32,16 @@ EOF
 fail() { printf 'Error: %s\n' "$1" >&2; exit 1; }
 require_command() { command -v "$1" >/dev/null || fail "$1 is required"; }
 
-repository=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+origin_url=$(git -C "$worktree" remote get-url origin)
+case "$origin_url" in
+  https://github.com/*) repository=${origin_url#https://github.com/} ;;
+  git@github.com:*) repository=${origin_url#git@github.com:} ;;
+  ssh://git@github.com/*) repository=${origin_url#ssh://git@github.com/} ;;
+  *) fail "origin is not a GitHub repository: $origin_url" ;;
+esac
+repository=${repository%.git}
+[[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || \
+  fail "invalid GitHub repository: $repository"
 owner=${repository%%/*}
 branch=$(git -C "$worktree" branch --show-current)
 image_repo="ghcr.io/${owner}/vllm-cohere2-vision"
@@ -55,7 +64,7 @@ latest_run_json() {
 }
 
 print_run() {
-  jq -r '"run=\(.id) status=\(.status) conclusion=\(.conclusion // \"-\")\n" +
+  jq -r '"run=\(.id) status=\(.status) conclusion=\(.conclusion // "-")\n" +
     "commit=\(.head_sha)\nurl=\(.html_url)"'
 }
 
