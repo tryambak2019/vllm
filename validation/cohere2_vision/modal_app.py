@@ -26,6 +26,7 @@ DATASET_ID = "lmms-lab-encoder/llava-bench-in-the-wild"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
 PRODUCT_COMMIT = "0bcfa4f2d33ef6cced8fb37ae3bf58ade6924f96"
 TEST_PATH = "tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py"
+TEST_PYTHON = "/usr/bin/python3"
 CACHE_MOUNT = Path("/root/.cache/huggingface")
 RESULTS_MOUNT = Path("/results")
 MAX_LOG_BYTES = 20 * 1024 * 1024
@@ -231,7 +232,7 @@ def _ppl_report(log_path: Path) -> list[dict[str, Any]]:
 def stage_inputs() -> dict[str, Any]:
     """Populate a private cache from immutable public revisions without a GPU."""
     command = [
-        "python3",
+        TEST_PYTHON,
         "-c",
         (
             "from datasets import load_dataset; "
@@ -243,17 +244,20 @@ def stage_inputs() -> dict[str, Any]:
     ]
     output = subprocess.run(
         command,
-        check=True,
+        check=False,
         capture_output=True,
         env=_subprocess_env(offline=False),
         text=True,
         timeout=100 * 60,
     )
+    if output.returncode:
+        detail = _redact((output.stdout + output.stderr)[-4000:])
+        raise RuntimeError(f"input staging failed ({output.returncode}):\n{detail}")
     # Prove the exact test's unpinned dataset call resolves from this pinned
     # cache while offline; otherwise the later network-blocked GPU run fails.
     subprocess.run(
         [
-            "python3",
+            TEST_PYTHON,
             "-c",
             (
                 "from datasets import load_dataset; "
@@ -306,7 +310,7 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
     run_dir = RESULTS_MOUNT / run_id
     run_dir.mkdir(parents=True)
     log_path = run_dir / "pytest.log"
-    command = ["python3", "-m", "pytest", "-v", "-s", TEST_PATH]
+    command = [TEST_PYTHON, "-m", "pytest", "-v", "-s", TEST_PATH]
     summary: dict[str, Any] = {
         "schema_version": 1,
         "run_id": run_id,
@@ -331,7 +335,7 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
         ).strip()
         runtime = {
             "cuda": subprocess.check_output(
-                ["python3", "-c", "import torch; print(torch.version.cuda)"],
+                [TEST_PYTHON, "-c", "import torch; print(torch.version.cuda)"],
                 text=True,
             ).strip(),
             "packages": {
