@@ -43,6 +43,7 @@ if "@sha256:" not in REGISTRY_IMAGE:
 image = modal.Image.from_registry(
     REGISTRY_IMAGE,
     setup_dockerfile_commands=["ENTRYPOINT []", "CMD []"],
+    add_python="3.14",
     platform="linux/amd64",
 )
 cache_volume = modal.Volume.from_name(

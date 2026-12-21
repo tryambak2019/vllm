@@ -7,7 +7,6 @@ on:
       - issue-72871-cohere2-vision-modal-harness
     paths:
       - .github/workflows/cohere2-vision-modal-image.yml
-      - validation/cohere2_vision/**
 
 permissions:
   contents: read
