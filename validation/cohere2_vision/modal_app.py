@@ -14,6 +14,7 @@ import traceback
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 
 import modal
@@ -23,7 +24,7 @@ MODEL_ID = "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration"
 MODEL_REVISION = "ca5be3c9df07de3d3df3b5b016e11ee5f03e3591"
 DATASET_ID = "lmms-lab-encoder/llava-bench-in-the-wild"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
-PRODUCT_COMMIT = "731fee0e0ee29f3983bedf8c6bc69c7119336d17"
+PRODUCT_COMMIT = "0a657ccd11f7b0f22869fcc04bbed35934b579e5"
 TEST_PATH = "tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py"
 TEST_PYTHON = "/usr/bin/python3"
 CACHE_MOUNT = Path("/root/.cache/huggingface")
@@ -198,6 +199,8 @@ def _classify(result: dict[str, Any]) -> str:
         return "ppl_mismatch"
     if "maximum context length" in text and "exceeds this limit" in text:
         return "prompt_too_long"
+    if "image features and image tokens do not match" in text:
+        return "image_token_contract_mismatch"
     if "couldn't reach" in text or "not found in the cached" in text:
         return "staged_input_missing"
     return "test_execution_error"
@@ -209,6 +212,12 @@ def _next_checks(classification: str) -> list[str]:
             "measure processed prompt lengths against the model context limit",
             "use a compatible checkpoint or an explicit synthetic config override",
             "do not truncate through an expanded multimodal span",
+        ]
+    if classification == "image_token_contract_mismatch":
+        return [
+            "compare the model config and processor image token IDs",
+            "compare both image token counts in the first processed prompt",
+            "run the CPU reference-input contract before another GPU run",
         ]
     return [
         "confirm staged model and dataset revisions",
@@ -222,6 +231,8 @@ def _ppl_report(log_path: Path) -> list[dict[str, Any]]:
     current: dict[str, Any] = {}
     for line in log_path.read_text(errors="replace").splitlines():
         if line.startswith("mm_device_do_normalize:"):
+            if current:
+                reports.append(current)
             current = {"mm_device_do_normalize": line.rsplit(" ", 1)[-1] == "True"}
         elif current and line.startswith("VLLM:"):
             current["vllm"] = float(line.rsplit(" ", 1)[-1])
@@ -231,6 +242,21 @@ def _ppl_report(log_path: Path) -> list[dict[str, Any]]:
             current["relative_difference_percent"] = float(line.rsplit(" ", 1)[-1])
             reports.append(current)
             current = {}
+    if current:
+        reports.append(current)
+    return reports
+
+
+def _input_contract_reports(log_path: Path) -> list[dict[str, Any]]:
+    reports: list[dict[str, Any]] = []
+    mm_device_do_normalize: bool | None = None
+    for line in log_path.read_text(errors="replace").splitlines():
+        if line.startswith("mm_device_do_normalize:"):
+            mm_device_do_normalize = line.rsplit(" ", 1)[-1] == "True"
+        elif line.startswith("HF input contract:"):
+            report = json.loads(line.removeprefix("HF input contract:").strip())
+            report["mm_device_do_normalize"] = mm_device_do_normalize
+            reports.append(report)
     return reports
 
 
@@ -251,6 +277,104 @@ def _runtime_inventory() -> dict[str, Any]:
         timeout=30,
     )
     return json.loads(output)
+
+
+def _reference_input_contract() -> dict[str, Any]:
+    script = dedent(
+        f"""
+        import json
+        import torch
+        from datasets import load_dataset
+        from transformers import (
+            AutoConfig,
+            AutoModelForImageTextToText,
+            AutoProcessor,
+            AutoTokenizer,
+        )
+
+        model_id = {MODEL_ID!r}
+        revision = {MODEL_REVISION!r}
+        processor = AutoProcessor.from_pretrained(
+            model_id, revision=revision, local_files_only=True
+        )
+        config = AutoConfig.from_pretrained(
+            model_id, revision=revision, local_files_only=True
+        )
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_id, revision=revision, local_files_only=True
+        )
+        assert tokenizer.name_or_path and processor.tokenizer
+        processor.patch_size = config.vision_config.image_size // (
+            config.vision_config.patch_size * config.downsample_factor
+        )
+        dataset = load_dataset({DATASET_ID!r}, split="train")
+        assert len(dataset) == 60
+        row = dataset[0]
+        image = row["image"].convert("RGB")
+        conversation = [
+            {{
+                "role": "user",
+                "content": [
+                    {{"type": "image"}},
+                    {{"type": "text", "text": row["question"]}},
+                ],
+            }},
+            {{
+                "role": "assistant",
+                "content": [{{"type": "text", "text": row["gpt_answer"]}}],
+            }},
+        ]
+        prompt = processor.apply_chat_template(
+            conversation, add_generation_prompt=False, tokenize=False
+        )
+        inputs = processor(
+            text=[prompt], images=[image], padding=True, return_tensors="pt"
+        )
+        input_ids = inputs["input_ids"]
+        raw_config_id = config.image_token_id
+        processor_id = processor.image_token_id
+        report = {{
+            "raw_config_image_token_count": int((input_ids == raw_config_id).sum()),
+            "raw_config_image_token_id": raw_config_id,
+            "processor_image_token_count": int((input_ids == processor_id).sum()),
+            "processor_image_token_id": processor_id,
+            "input_shapes": {{
+                key: list(value.shape)
+                for key, value in inputs.items()
+                if hasattr(value, "shape")
+            }},
+            "input_dtypes": {{
+                key: str(value.dtype)
+                for key, value in inputs.items()
+                if hasattr(value, "dtype")
+            }},
+        }}
+        config.image_token_id = processor_id
+        config.text_config.max_position_embeddings = 1280
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_id, revision=revision, config=config, local_files_only=True
+        )
+        with torch.inference_mode():
+            logits = model(**inputs).logits
+        report.update(
+            {{
+                "effective_config_image_token_count": int(
+                    (input_ids == config.image_token_id).sum()
+                ),
+                "effective_config_image_token_id": config.image_token_id,
+                "reference_forward_logits_shape": list(logits.shape),
+            }}
+        )
+        print(json.dumps(report, sort_keys=True))
+        """
+    )
+    output = subprocess.check_output(
+        [TEST_PYTHON, "-c", script],
+        env=_subprocess_env(offline=True),
+        text=True,
+        timeout=10 * 60,
+    )
+    return json.loads(output.splitlines()[-1])
 
 
 def _gpu_compatibility() -> dict[str, Any]:
@@ -316,33 +440,9 @@ def stage_inputs() -> dict[str, Any]:
     if output.returncode:
         detail = _redact((output.stdout + output.stderr)[-4000:])
         raise RuntimeError(f"input staging failed ({output.returncode}):\n{detail}")
-    # Prove the exact test's unpinned dataset call resolves from this pinned
-    # cache while offline; otherwise the later network-blocked GPU run fails.
-    subprocess.run(
-        [
-            TEST_PYTHON,
-            "-c",
-            (
-                "from datasets import load_dataset; "
-                "from transformers import (AutoConfig, AutoModelForImageTextToText, "
-                "AutoProcessor, AutoTokenizer); "
-                f"kw={{'revision': {MODEL_REVISION!r}, 'local_files_only': True}}; "
-                f"c=AutoConfig.from_pretrained({MODEL_ID!r}, **kw); "
-                f"t=AutoTokenizer.from_pretrained({MODEL_ID!r}, **kw); "
-                f"p=AutoProcessor.from_pretrained({MODEL_ID!r}, **kw); "
-                f"m=AutoModelForImageTextToText.from_pretrained({MODEL_ID!r}, **kw); "
-                "assert t.name_or_path and p.tokenizer; "
-                "assert m.config.model_type == c.model_type; "
-                f"d=load_dataset({DATASET_ID!r}, split='train'); "
-                "assert len(d) == 60"
-            ),
-        ],
-        check=True,
-        capture_output=True,
-        env=_subprocess_env(offline=True),
-        text=True,
-        timeout=10 * 60,
-    )
+    # Prove the exact test's unpinned dataset call and all model artifacts
+    # resolve offline, then run one corrected reference-model input.
+    reference_input_contract = _reference_input_contract()
     collection = subprocess.run(
         [TEST_PYTHON, "-m", "pytest", "--collect-only", "-q", TEST_PATH],
         check=False,
@@ -365,6 +465,7 @@ def stage_inputs() -> dict[str, Any]:
             "samples": 60,
         },
         "artifact_closure": ["config", "model", "processor", "tokenizer"],
+        "reference_input_contract": reference_input_contract,
     }
     _write_json(CACHE_MOUNT / ".cohere2-vision-inputs.json", marker)
     cache_volume.commit()
@@ -411,6 +512,7 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
         "product_commit": PRODUCT_COMMIT,
         "model": marker["model"],
         "dataset": marker["dataset"],
+        "reference_input_contract": marker.get("reference_input_contract"),
         "gpu_requested": gpu_name,
         "test": TEST_PATH,
     }
@@ -439,8 +541,16 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
         )
         result = _run_logged(command, log_path)
         reports = _ppl_report(log_path)
+        input_contract_reports = _input_contract_reports(log_path)
         status = "pass" if result["returncode"] == 0 else "error"
-        summary.update({"status": status, "result": result, "ppl_reports": reports})
+        summary.update(
+            {
+                "status": status,
+                "result": result,
+                "ppl_reports": reports,
+                "input_contract_reports": input_contract_reports,
+            }
+        )
         if result["returncode"] != 0:
             classification = _classify(result)
             _write_json(
@@ -448,6 +558,7 @@ def run_exact_pytest(gpu_name: str) -> dict[str, Any]:
                 {
                     "classification": classification,
                     "authoritative_returncode": result["returncode"],
+                    "input_contract_reports": input_contract_reports,
                     "log_tail": result["log_tail"],
                     "next_checks": _next_checks(classification),
                 },

@@ -1,7 +1,7 @@
 # Cohere2 Vision GPU validation harness
 
 This fork-only harness validates product commit
-`731fee0e0ee29f3983bedf8c6bc69c7119336d17`. It does not belong in the
+`0a657ccd11f7b0f22869fcc04bbed35934b579e5`. It does not belong in the
 upstream product PR.
 
 ## Grounded configuration
