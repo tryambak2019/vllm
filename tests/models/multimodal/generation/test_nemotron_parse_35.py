@@ -14,6 +14,7 @@ from ....conftest import HfRunner, PromptImageInput, VllmRunner
 from .test_nemotron_parse import mask_bbox_tokens
 
 MODEL = "nvidia/Nemotron-3.5-Parse"
+MODEL_REVISION = "c06ae3d0360b0c7ad02dd2c8ca678eb8d379f423"
 PROMPT = (
     "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
 )
@@ -75,6 +76,7 @@ def test_model(
 
     with vllm_runner(
         MODEL,
+        revision=MODEL_REVISION,
         dtype=dtype,
         max_model_len=16384,
         enable_chunked_prefill=True,
@@ -92,7 +94,11 @@ def test_model(
         tokenizer = vllm_model.llm.get_tokenizer()
 
     with hf_runner(
-        MODEL, dtype=dtype, auto_cls=AutoModel, trust_remote_code=True
+        MODEL,
+        revision=MODEL_REVISION,
+        dtype=dtype,
+        auto_cls=AutoModel,
+        trust_remote_code=True,
     ) as hf_model:
         hf_outputs = generate_hf_logprobs_from_logits(
             hf_model, prompts, images, max_tokens, num_logprobs

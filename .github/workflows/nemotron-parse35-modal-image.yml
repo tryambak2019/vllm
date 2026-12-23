@@ -1,0 +1,262 @@
+name: Build Nemotron Parse 3.5 validation image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - issue-72871-nemotron-parse35-device-normalize
+    paths:
+      - .github/workflows/nemotron-parse35-modal-image.yml
+      - CMakeLists.txt
+      - cmake/**
+      - csrc/**
+      - docker/Dockerfile
+      - pyproject.toml
+      - requirements/**
+      - rust/**
+      - setup.py
+      - tests/models/multimodal/generation/test_nemotron_parse_35.py
+      - tools/**
+      - validation/nemotron_parse35/**
+      - vllm/**
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: nemotron-parse35-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-nemotron-parse35
+  PRECOMPILED_COMMIT: d36f9fc62ef7fc47eefaa2c99295327005f4326d
+  MODEL_REVISION: c06ae3d0360b0c7ad02dd2c8ca678eb8d379f423
+  DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out source and harness
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the precompiled-extension boundary
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$PRECOMPILED_COMMIT" HEAD
+          changed="$(git diff --name-only "$PRECOMPILED_COMMIT"..HEAD -- \
+            CMakeLists.txt cmake csrc rust)"
+          if [[ -n "$changed" ]]; then
+            echo "Native sources changed after $PRECOMPILED_COMMIT" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Every pushed target and mode=max registry cache is a restart point.
+      - name: Checkpoint dependency foundation
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-base
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after base checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint source wheel
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after wheel checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint test dependencies
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: test-deps
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-test-deps
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk before test image
+        run: docker buildx prune --all --force
+
+      - name: Build and push exact-test image
+        id: build
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: test
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            VLLM_BUILD_COMMIT=${{ github.sha }}
+            VLLM_BUILD_PIPELINE=github-actions
+            VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            torch_cuda_arch_list=8.9
+            max_jobs=4
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"${manifest}")"
+          if [[ -z "$runnable_digest" ]]; then
+            runnable_digest="$INDEX_DIGEST"
+          fi
+          [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify CPU-visible payload and test collection
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}@${RUNNABLE_DIGEST}"
+          docker run --rm --entrypoint python3 "$image" -c '
+          import importlib.metadata, json, torch
+          print(json.dumps({
+              "cuda": torch.version.cuda,
+              "datasets": importlib.metadata.version("datasets"),
+              "pytest": importlib.metadata.version("pytest"),
+              "torch": torch.__version__,
+              "transformers": importlib.metadata.version("transformers"),
+              "vllm": importlib.metadata.version("vllm"),
+          }, sort_keys=True))
+          ' > runtime-inventory.json
+          docker run --rm --entrypoint python3 "$image" -m compileall -q \
+            validation/nemotron_parse35
+          docker run --rm --entrypoint python3 "$image" -m pytest \
+            --collect-only -q \
+            tests/models/multimodal/generation/test_nemotron_parse_35.py \
+            > pytest-collection.txt
+          grep -F '1 test collected' pytest-collection.txt
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          harness_sha256="$(find validation/nemotron_parse35 -type f -print0 | \
+            sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)"
+          jq -n \
+            --arg source_commit "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg precompiled_commit "$PRECOMPILED_COMMIT" \
+            --arg model_revision "$MODEL_REVISION" \
+            --arg dataset_revision "$DATASET_REVISION" \
+            --arg harness_sha256 "$harness_sha256" \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile runtime runtime-inventory.json \
+            '{
+              schema_version: 1,
+              source_commit: $source_commit,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              precompiled_extension_commit: $precompiled_commit,
+              cuda_architecture: "8.9",
+              model_revision: $model_revision,
+              dataset_revision: $dataset_revision,
+              harness_sha256: $harness_sha256,
+              workflow_url: $workflow_url,
+              runtime: $runtime[0]
+            }' > image-provenance.json
+          printf '### Nemotron Parse 3.5 image\n\n`%s@%s`\n' \
+            "$IMAGE_NAME" "$RUNNABLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nemotron-parse35-image-${{ github.sha }}
+          path: |
+            image-provenance.json
+            runtime-inventory.json
+            pytest-collection.txt
+          if-no-files-found: error
+          retention-days: 30
