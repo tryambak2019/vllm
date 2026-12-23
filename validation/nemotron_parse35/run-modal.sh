@@ -22,6 +22,8 @@ Modes:
   preflight        Check GitHub, public GHCR pull, source, and Modal auth (no GPU).
   stage            Cache pinned model, dataset, and image asset (no GPU).
   validate-ppl     Compare device normalization off/on PPL on one L40S.
+  validate-reference-ppl
+                   Compare Transformers and both vLLM modes on one L40S.
   validate-parity  Run the committed HF/vLLM generation parity test on one L40S.
   get-results      Download the private result volume (no GPU).
 
@@ -151,15 +153,21 @@ ensure_modal_auth() { "${modal[@]}" profile current >/dev/null; }
 
 run_modal() {
   local entrypoint=$1 image_info image_ref source_commit
+  local -a run_args=(run)
   shift
   image_info=$(resolve_image_info)
   image_ref=$(jq -r '.image' <<<"$image_info")
   source_commit=$(jq -r '.source_commit' <<<"$image_info")
   verify_public_image "$image_ref"
   verify_local_source "$source_commit"
+  if [[ ${VLLM_MODAL_DETACH:-} == 1 ]]; then
+    run_args+=(--detach)
+  fi
+  printf 'Modal source=%s image=%s detached=%s\n' \
+    "$source_commit" "$image_ref" "${VLLM_MODAL_DETACH:-0}" >&2
   (cd "$worktree" && \
     VLLM_IMAGE="$image_ref" VLLM_SOURCE_COMMIT="$source_commit" \
-    "${modal[@]}" run "$script_dir/modal_app.py::$entrypoint" "$@")
+    "${modal[@]}" "${run_args[@]}" "$script_dir/modal_app.py::$entrypoint" "$@")
 }
 
 case "$mode" in
@@ -184,12 +192,12 @@ case "$mode" in
     ensure_modal_auth
     run_modal stage
     ;;
-  validate-ppl|validate-parity)
+  validate-ppl|validate-reference-ppl|validate-parity)
     [[ ${VLLM_MODAL_GPU_APPROVED:-} == 1 ]] || \
       fail 'set VLLM_MODAL_GPU_APPROVED=1 only after explicit GPU approval'
     ensure_modal_auth
     suite=${mode#validate-}
-    run_modal main --gpu L40S --suite "$suite"
+    VLLM_MODAL_DETACH=1 run_modal main --gpu L40S --suite "$suite"
     ;;
   get-results)
     ensure_modal_auth

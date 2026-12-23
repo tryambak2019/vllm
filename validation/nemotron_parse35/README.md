@@ -21,6 +21,10 @@ not part of the upstream product PR.
   token count, generate the same first token for every case, and differ by less
   than 1% in token-weighted prompt PPL. One percent is the existing multimodal
   PPL default in `ppl_utils.py`.
+- Reference-PPL acceptance: the pinned Transformers model and both vLLM modes
+  score the same tokens and cases, every pair differs by less than 1%, and the
+  two vLLM modes retain exact first-token parity. This isolated suite produces
+  the independent constant used by the upstream generation-PPL test.
 - Output acceptance: the committed generation test compares 100 greedy BF16
   tokens and top-five log probabilities against the pinned Hugging Face model
   for ten copies of `paper-11.png`.
@@ -56,13 +60,17 @@ validation/nemotron_parse35/run-modal.sh stage
 VLLM_MODAL_GPU_APPROVED=1 \
   validation/nemotron_parse35/run-modal.sh validate-ppl
 VLLM_MODAL_GPU_APPROVED=1 \
+  validation/nemotron_parse35/run-modal.sh validate-reference-ppl
+VLLM_MODAL_GPU_APPROVED=1 \
   validation/nemotron_parse35/run-modal.sh validate-parity
 validation/nemotron_parse35/run-modal.sh get-results
 ```
 
 `preflight`, `stage`, `status`, `wait-image`, and `get-results` do not allocate
 a GPU. The launcher refuses a dirty or different local commit, a mutable image
-tag, and GPU execution without the approval environment variable.
+tag, and GPU execution without the approval environment variable. Billed GPU
+runs use Modal's detached mode, so a local client disconnect does not stop the
+remote experiment.
 
 ## Security, logs, and RCA
 
@@ -80,14 +88,18 @@ generation asset are rehashed before a GPU allocation.
 Every GPU run writes a unique directory to the private results Volume:
 
 - `config.json`: immutable image/source/input identities, runtime, and GPU;
-- bounded, redacted per-stage logs capped at 20 MiB;
+- bounded, redacted private per-stage logs capped at 20 MiB;
 - `ppl-false.json` and `ppl-true.json`: PPL, token/sample counts, timings,
   versions, effective flag, and generated-token evidence;
 - `comparison.json`: exact comparability checks and the 1% decision;
-- `summary.json`: authoritative status and subprocess return codes;
-- `rca.json` on failure: classification, sanitized tail, and concrete checks.
+- `summary.json`: authoritative status and structured subprocess metadata;
+- `rca.json` on failure: phase, classification, safe execution fields, and
+  concrete checks;
+- `manifest.json`: byte size and SHA-256 digest for every run artifact.
 
-RCA distinguishes GPU OOM, timeout, storage exhaustion, staged-input
-integrity, flag plumbing, prompt-logprob contract, numerical/output mismatch,
-and generic execution failure. Raw private logs, GPU UUIDs, billing details,
-and local filesystem paths should not be pasted into an upstream PR.
+Arbitrary subprocess tails are never copied into `summary.json` or `rca.json`.
+RCA distinguishes GPU OOM, timeout, storage exhaustion, offline artifact
+absence, checkpoint loading, staged-input integrity, flag plumbing,
+prompt-logprob contract, numerical/output mismatch, and generic execution
+failure. Raw private logs, GPU UUIDs, billing details, and local filesystem
+paths should not be pasted into an upstream PR.

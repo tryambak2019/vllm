@@ -208,6 +208,8 @@ jobs:
           ' > runtime-inventory.json
           docker run --rm --entrypoint python3 "$image" -m compileall -q \
             validation/nemotron_parse35
+          docker run --rm --entrypoint python3 "$image" \
+            validation/nemotron_parse35/test_harness_controls.py
           docker run --rm --entrypoint python3 "$image" -m pytest \
             --collect-only -q \
             tests/models/multimodal/generation/test_nemotron_parse_35.py \

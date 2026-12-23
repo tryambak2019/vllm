@@ -71,7 +71,11 @@ def main() -> None:
 
     cases_path = DATASET_DIR / "cases.json"
     _write_json(cases_path, cases)
-    model = {"repo_id": MODEL_ID, "revision": MODEL_REVISION}
+    model = {
+        "repo_id": MODEL_ID,
+        "revision": MODEL_REVISION,
+        "code_revision": MODEL_REVISION,
+    }
     dataset_marker = {
         "repo_id": DATASET_ID,
         "revision": DATASET_REVISION,

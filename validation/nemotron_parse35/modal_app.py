@@ -18,6 +18,16 @@ from pathlib import Path
 from typing import Any
 
 import modal
+from harness_controls import (
+    classify as _classify,
+)
+from harness_controls import (
+    next_checks as _next_checks,
+)
+from harness_controls import (
+    public_execution as _public_execution,
+)
+from PIL import Image as PILImage
 
 APP_NAME = "vllm-nemotron-parse35-validation"
 MODEL_ID = "nvidia/Nemotron-3.5-Parse"
@@ -32,14 +42,17 @@ ASSET_CACHE = DATASET_MOUNT / "assets"
 RESULTS_MOUNT = Path("/results")
 HARNESS_DIR = Path("/vllm-workspace/validation/nemotron_parse35")
 PPL_WORKER = HARNESS_DIR / "ppl_worker.py"
+HF_PPL_WORKER = HARNESS_DIR / "hf_ppl_worker.py"
 GENERATION_TEST = "tests/models/multimodal/generation/test_nemotron_parse_35.py"
 MAX_LOG_BYTES = 20 * 1024 * 1024
 WORKER_TIMEOUT_SECONDS = 45 * 60
+REFERENCE_WORKER_TIMEOUT_SECONDS = 25 * 60
 PPL_TOLERANCE = 0.01
 EXPECTED_CUDA_VERSION = "13.2"
 EXPECTED_GPU_CAPABILITY = [8, 9]
 MIN_GPU_MEMORY_BYTES = 44 * 1024**3
 MAX_STAGED_IMAGE_BYTES = 32 * 1024**2
+MAX_STAGED_IMAGE_PIXELS = 100_000_000
 MAX_STAGED_DATASET_BYTES = 512 * 1024**2
 
 try:
@@ -87,6 +100,10 @@ results_volume = modal.Volume.from_name(
 app = modal.App(APP_NAME)
 
 
+class ValidationComparisonError(RuntimeError):
+    pass
+
+
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -100,6 +117,10 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _tree_bytes(root: Path) -> int:
+    return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
 
 
 def _subprocess_env(*, offline: bool) -> dict[str, str]:
@@ -164,7 +185,13 @@ def _redact(text: str) -> str:
     return text
 
 
-def _run_logged(command: list[str], log_path: Path) -> dict[str, Any]:
+def _run_logged(
+    command: list[str],
+    log_path: Path,
+    *,
+    phase: str,
+    timeout_seconds: int = WORKER_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
     started = time.monotonic()
     process = subprocess.Popen(
         command,
@@ -196,70 +223,22 @@ def _run_logged(command: list[str], log_path: Path) -> dict[str, Any]:
     reader.start()
     timed_out = False
     try:
-        returncode = process.wait(timeout=WORKER_TIMEOUT_SECONDS)
+        returncode = process.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
         os.killpg(process.pid, signal.SIGKILL)
         returncode = process.wait()
     reader.join(timeout=30)
     return {
-        "command": command,
+        "phase": phase,
         "returncode": returncode,
         "timed_out": timed_out,
         "elapsed_seconds": time.monotonic() - started,
         "log": log_path.name,
         "log_bytes": state["written"],
         "log_truncated": state["truncated"],
-        "log_tail": state["tail"],
+        "_diagnostic_tail": state["tail"],
     }
-
-
-def _classify(result: dict[str, Any]) -> str:
-    text = "\n".join(result.get("log_tail", [])).lower()
-    if "out of memory" in text or "cuda oom" in text:
-        return "gpu_out_of_memory"
-    if "no space left" in text:
-        return "storage_exhausted"
-    if result.get("timed_out"):
-        return "timeout"
-    if "image digest mismatch" in text or "pinned inputs are not staged" in text:
-        return "staged_input_integrity"
-    if "device-normalize=" in text and "resolved to" in text:
-        return "normalization_flag_contract"
-    if "prompt logprobs" in text:
-        return "prompt_logprob_contract"
-    if "assertionerror" in text or "mismatch" in text:
-        return "output_parity_mismatch"
-    return "test_execution_error"
-
-
-def _next_checks(classification: str) -> list[str]:
-    checks = {
-        "gpu_out_of_memory": [
-            "confirm the L40S reports at least 44 GiB binary device memory",
-            "inspect model and KV-cache allocations before changing the 0.7 budget",
-        ],
-        "normalization_flag_contract": [
-            "inspect SupportsMultiModal.supports_mm_device_do_normalize",
-            "confirm the requested flag reaches MultiModalConfig",
-        ],
-        "prompt_logprob_contract": [
-            "compare expanded prompt token counts in flag-on and flag-off modes",
-            "confirm only the leading image placeholder token is excluded",
-        ],
-        "output_parity_mismatch": [
-            "compare raw uint8 and host-normalized patches before RADIO projection",
-            "compare image_sizes and content_sizes for the first divergent page",
-            "inspect the first divergent prompt logprob and generated token",
-        ],
-    }
-    return checks.get(
-        classification,
-        [
-            "confirm image, source, model, and dataset digests",
-            "inspect the sanitized log tail before spending another GPU allocation",
-        ],
-    )
 
 
 def _runtime_inventory() -> dict[str, Any]:
@@ -319,6 +298,7 @@ def _staging_marker() -> dict[str, Any]:
     if (
         model.get("repo_id") != MODEL_ID
         or model.get("revision") != MODEL_REVISION
+        or model.get("code_revision") != MODEL_REVISION
         or not model.get("remote_code_sha256")
     ):
         raise RuntimeError("staged model revision does not match the harness")
@@ -348,9 +328,12 @@ def _staging_marker() -> dict[str, Any]:
         size = image.stat().st_size
         if size > MAX_STAGED_IMAGE_BYTES:
             raise RuntimeError(f"staged image exceeds byte limit: {image.name}")
-        total_bytes += size
         if _sha256(image) != case["image_sha256"]:
             raise RuntimeError(f"staged image failed integrity checks: {image.name}")
+        with PILImage.open(image) as decoded:
+            if decoded.width * decoded.height > MAX_STAGED_IMAGE_PIXELS:
+                raise RuntimeError(f"staged image exceeds pixel limit: {image.name}")
+        total_bytes += size
     if total_bytes > MAX_STAGED_DATASET_BYTES:
         raise RuntimeError("staged dataset exceeds its aggregate byte limit")
     asset = ASSET_CACHE / "vllm_public_assets" / "paper-11.png"
@@ -432,6 +415,8 @@ def stage_inputs() -> dict[str, Any]:
     model_marker = {
         "repo_id": MODEL_ID,
         "revision": MODEL_REVISION,
+        "code_revision": MODEL_REVISION,
+        "snapshot_bytes": _tree_bytes(MODEL_DIR),
         "remote_code_sha256": remote_code,
     }
     _write_json(MODEL_DIR / ".parse35-model.json", model_marker)
@@ -512,7 +497,7 @@ def _new_run(
     run_dir = RESULTS_MOUNT / run_id
     run_dir.mkdir(parents=True)
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "run_id": run_id,
         "kind": kind,
         "status": "error",
@@ -525,30 +510,48 @@ def _new_run(
     return run_dir, summary
 
 
-def _record_failure(
-    run_dir: Path, result: dict[str, Any], error: BaseException
-) -> None:
+def _write_evidence_manifest(run_dir: Path) -> None:
+    artifacts = {}
+    for path in sorted(run_dir.iterdir()):
+        if (
+            path.is_file()
+            and path.name != "manifest.json"
+            and not path.name.endswith(".tmp")
+        ):
+            artifacts[path.name] = {
+                "bytes": path.stat().st_size,
+                "sha256": _sha256(path),
+            }
+    _write_json(
+        run_dir / "manifest.json",
+        {"schema_version": 1, "artifacts": artifacts},
+    )
+
+
+def _record_failure(run_dir: Path, result: dict[str, Any], error: BaseException) -> str:
     classification = _classify(result)
-    error_text = str(error).lower()
-    if "parity mismatch" in error_text or "generation parity" in error_text:
+    if isinstance(error, ValidationComparisonError):
         classification = "output_parity_mismatch"
-    elif "incompatible gpu runtime" in error_text:
+    elif "incompatible gpu runtime" in str(error).lower():
         classification = "incompatible_gpu_runtime"
-    elif "staged" in error_text and (
-        "integrity" in error_text or "revision" in error_text
+    elif "staged" in str(error).lower() and (
+        "integrity" in str(error).lower() or "revision" in str(error).lower()
     ):
         classification = "staged_input_integrity"
+    exception_log = _redact(traceback.format_exc())[:MAX_LOG_BYTES]
+    (run_dir / "exception.log").write_text(exception_log)
     _write_json(
         run_dir / "rca.json",
         {
+            "schema_version": 2,
             "classification": classification,
             "error_type": type(error).__name__,
-            "error": _redact(str(error)),
-            "log_tail": result.get("log_tail", []),
+            "phase": result.get("phase", "orchestration"),
+            "execution": _public_execution(result),
             "next_checks": _next_checks(classification),
-            "traceback": _redact(traceback.format_exc()),
         },
     )
+    return classification
 
 
 @app.function(
@@ -569,7 +572,7 @@ def run_ppl(gpu_name: str) -> dict[str, Any]:
     """Run flag-off and flag-on PPL sequentially on one networkless L40S."""
     marker = _staging_marker()
     run_dir, summary = _new_run("ppl", marker, gpu_name)
-    result: dict[str, Any] = {}
+    result: dict[str, Any] = {"phase": "preflight"}
     try:
         config = {
             **summary,
@@ -594,12 +597,17 @@ def run_ppl(gpu_name: str) -> dict[str, Any]:
                 "--mm-device-do-normalize",
                 mode,
             ]
-            result = _run_logged(command, run_dir / f"ppl-{mode}.log")
-            executions[mode] = result
+            result = _run_logged(
+                command,
+                run_dir / f"ppl-{mode}.log",
+                phase=f"vllm_normalization_{'on' if mode == 'true' else 'off'}",
+            )
+            executions[mode] = _public_execution(result)
             if result["returncode"] or not output.exists():
                 raise RuntimeError(f"PPL worker {mode} failed")
             reports[mode] = json.loads(output.read_text())
 
+        result = {"phase": "comparison"}
         disabled, enabled = reports["false"], reports["true"]
         comparable = (
             disabled["status"] == enabled["status"] == "pass"
@@ -628,18 +636,180 @@ def run_ppl(gpu_name: str) -> dict[str, Any]:
             }
         )
         if not passed:
-            raise AssertionError(f"PPL/output parity mismatch: {comparison}")
+            raise ValidationComparisonError("PPL/output parity mismatch")
     except BaseException as error:
+        classification = _record_failure(run_dir, result, error)
         summary.update(
             {
                 "status": "error",
                 "error_type": type(error).__name__,
-                "error": _redact(str(error)),
+                "classification": classification,
             }
         )
-        _record_failure(run_dir, result, error)
     finally:
         _write_json(run_dir / "summary.json", summary)
+        _write_evidence_manifest(run_dir)
+        _write_json(RESULTS_MOUNT / "latest.json", {"run_id": summary["run_id"]})
+        results_volume.commit()
+    return summary
+
+
+@app.function(
+    image=image,
+    volumes={
+        MODEL_MOUNT: model_volume,
+        DATASET_MOUNT: dataset_volume,
+        RESULTS_MOUNT: results_volume,
+    },
+    timeout=60 * 60,
+    max_containers=1,
+    min_containers=0,
+    buffer_containers=0,
+    scaledown_window=2,
+    block_network=True,
+)
+def run_reference_ppl(gpu_name: str) -> dict[str, Any]:
+    """Compare Transformers, host-normalized, and device-normalized PPL."""
+    marker = _staging_marker()
+    run_dir, summary = _new_run("reference-ppl", marker, gpu_name)
+    result: dict[str, Any] = {"phase": "preflight"}
+    try:
+        _write_json(
+            run_dir / "config.json",
+            {
+                **summary,
+                "gpu": _gpu_compatibility(),
+                "runtime": _runtime_inventory(),
+                "ppl_tolerance": PPL_TOLERANCE,
+                "scoring": {
+                    "dtype": "bfloat16",
+                    "image_token_id": 1,
+                    "image_tokens_excluded": True,
+                    "samples": 60,
+                },
+            },
+        )
+        jobs = {
+            "transformers": [
+                "/usr/bin/python3",
+                str(HF_PPL_WORKER),
+                "--model-dir",
+                str(MODEL_DIR),
+                "--dataset-dir",
+                str(DATASET_MOUNT),
+                "--output",
+                str(run_dir / "ppl-transformers.json"),
+            ],
+            "vllm_off": [
+                "/usr/bin/python3",
+                str(PPL_WORKER),
+                "--model-dir",
+                str(MODEL_DIR),
+                "--dataset-dir",
+                str(DATASET_MOUNT),
+                "--output",
+                str(run_dir / "ppl-vllm-off.json"),
+                "--mm-device-do-normalize",
+                "false",
+            ],
+            "vllm_on": [
+                "/usr/bin/python3",
+                str(PPL_WORKER),
+                "--model-dir",
+                str(MODEL_DIR),
+                "--dataset-dir",
+                str(DATASET_MOUNT),
+                "--output",
+                str(run_dir / "ppl-vllm-on.json"),
+                "--mm-device-do-normalize",
+                "true",
+            ],
+        }
+        phases = {
+            "transformers": "hf_reference",
+            "vllm_off": "vllm_normalization_off",
+            "vllm_on": "vllm_normalization_on",
+        }
+        outputs = {
+            "transformers": run_dir / "ppl-transformers.json",
+            "vllm_off": run_dir / "ppl-vllm-off.json",
+            "vllm_on": run_dir / "ppl-vllm-on.json",
+        }
+        reports = {}
+        executions = {}
+        for name, command in jobs.items():
+            result = _run_logged(
+                command,
+                run_dir / f"{name}.log",
+                phase=phases[name],
+                timeout_seconds=REFERENCE_WORKER_TIMEOUT_SECONDS,
+            )
+            executions[name] = _public_execution(result)
+            if result["returncode"] or not outputs[name].exists():
+                raise RuntimeError(f"{phases[name]} worker failed")
+            reports[name] = json.loads(outputs[name].read_text())
+
+        result = {"phase": "comparison"}
+        hf = reports["transformers"]
+        disabled = reports["vllm_off"]
+        enabled = reports["vllm_on"]
+        comparable = (
+            hf["status"] == disabled["status"] == enabled["status"] == "pass"
+            and len({hf["n_tokens"], disabled["n_tokens"], enabled["n_tokens"]}) == 1
+            and len(
+                {
+                    hf["cases_sha256"],
+                    disabled["cases_sha256"],
+                    enabled["cases_sha256"],
+                }
+            )
+            == 1
+        )
+        differences = {
+            "hf_vs_vllm_off": abs(disabled["ppl"] - hf["ppl"]) / hf["ppl"],
+            "hf_vs_vllm_on": abs(enabled["ppl"] - hf["ppl"]) / hf["ppl"],
+            "vllm_off_vs_on": abs(enabled["ppl"] - disabled["ppl"]) / disabled["ppl"],
+        }
+        token_parity = (
+            enabled["details"]["generated_token_ids"]
+            == disabled["details"]["generated_token_ids"]
+        )
+        passed = (
+            comparable
+            and token_parity
+            and all(value < PPL_TOLERANCE for value in differences.values())
+        )
+        comparison = {
+            "status": "pass" if passed else "error",
+            "comparable": comparable,
+            "exact_vllm_generated_token_parity": token_parity,
+            "relative_ppl_differences": differences,
+            "tolerance": PPL_TOLERANCE,
+            "ppl": {name: report["ppl"] for name, report in reports.items()},
+            "scored_tokens": hf["n_tokens"],
+        }
+        _write_json(run_dir / "comparison.json", comparison)
+        summary.update(
+            {
+                "status": comparison["status"],
+                "comparison": comparison,
+                "executions": executions,
+            }
+        )
+        if not passed:
+            raise ValidationComparisonError("HF/vLLM PPL comparison failed")
+    except BaseException as error:
+        classification = _record_failure(run_dir, result, error)
+        summary.update(
+            {
+                "status": "error",
+                "error_type": type(error).__name__,
+                "classification": classification,
+            }
+        )
+    finally:
+        _write_json(run_dir / "summary.json", summary)
+        _write_evidence_manifest(run_dir)
         _write_json(RESULTS_MOUNT / "latest.json", {"run_id": summary["run_id"]})
         results_volume.commit()
     return summary
@@ -663,7 +833,7 @@ def run_generation_parity(gpu_name: str) -> dict[str, Any]:
     """Run the committed HF/vLLM BF16 logprob parity test offline."""
     marker = _staging_marker()
     run_dir, summary = _new_run("generation-parity", marker, gpu_name)
-    result: dict[str, Any] = {}
+    result: dict[str, Any] = {"phase": "preflight"}
     try:
         _write_json(
             run_dir / "config.json",
@@ -675,26 +845,31 @@ def run_generation_parity(gpu_name: str) -> dict[str, Any]:
             },
         )
         command = ["/usr/bin/python3", "-m", "pytest", "-v", "-s", GENERATION_TEST]
-        result = _run_logged(command, run_dir / "generation-parity.log")
+        result = _run_logged(
+            command,
+            run_dir / "generation-parity.log",
+            phase="generation_parity",
+        )
         summary.update(
             {
-                "result": result,
+                "result": _public_execution(result),
                 "status": "pass" if result["returncode"] == 0 else "error",
             }
         )
         if result["returncode"]:
-            raise AssertionError("generation parity pytest failed")
+            raise RuntimeError("generation parity pytest failed")
     except BaseException as error:
+        classification = _record_failure(run_dir, result, error)
         summary.update(
             {
                 "status": "error",
                 "error_type": type(error).__name__,
-                "error": _redact(str(error)),
+                "classification": classification,
             }
         )
-        _record_failure(run_dir, result, error)
     finally:
         _write_json(run_dir / "summary.json", summary)
+        _write_evidence_manifest(run_dir)
         _write_json(RESULTS_MOUNT / "latest.json", {"run_id": summary["run_id"]})
         results_volume.commit()
     return summary
@@ -715,10 +890,12 @@ def main(gpu: str = "L40S", suite: str = "ppl") -> None:
         raise ValueError("Parse 3.5 validation is budgeted for exactly one L40S")
     if suite == "ppl":
         result = run_ppl.with_options(gpu=gpu).remote(gpu)
+    elif suite == "reference-ppl":
+        result = run_reference_ppl.with_options(gpu=gpu).remote(gpu)
     elif suite == "parity":
         result = run_generation_parity.with_options(gpu=gpu).remote(gpu)
     else:
-        raise ValueError("suite must be 'ppl' or 'parity'")
+        raise ValueError("suite must be 'ppl', 'reference-ppl', or 'parity'")
     print(json.dumps(result, indent=2, sort_keys=True))
     if result["status"] != "pass":
         raise RuntimeError(f"validation status is {result['status']}")
