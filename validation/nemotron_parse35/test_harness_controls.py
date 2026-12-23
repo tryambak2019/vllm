@@ -144,6 +144,8 @@ class HarnessControlsTest(unittest.TestCase):
         self.assertNotIn("AutoModelForImageTextToText", transformer_imports)
         self.assertIn("torch.nn.functional.cross_entropy", source)
         self.assertNotIn("outputs.loss", source)
+        self.assertIn('text=[case["prompt"]]', source)
+        self.assertNotIn('text=["<pad>" + case["prompt"]]', source)
 
     def test_missing_checkpoint_loss_has_specific_rca(self):
         self.assertEqual(

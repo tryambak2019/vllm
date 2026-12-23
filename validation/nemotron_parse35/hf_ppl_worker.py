@@ -16,8 +16,6 @@ import torch
 from PIL import Image
 from transformers import AutoModel, AutoProcessor
 
-IMAGE_TOKEN_ID = 1
-
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -86,7 +84,7 @@ def _ppl(
         with Image.open(dataset_dir / case["image"]) as source:
             image = source.convert("RGB")
         inputs = processor(
-            text=["<pad>" + case["prompt"]],
+            text=[case["prompt"]],
             images=[image],
             padding=True,
             return_tensors="pt",
@@ -94,7 +92,7 @@ def _ppl(
         inputs.pop("labels", None)
         inputs = inputs.to("cuda")
         input_ids = inputs["input_ids"]
-        labels = input_ids.masked_fill(input_ids == IMAGE_TOKEN_ID, -100)
+        labels = input_ids.masked_fill(inputs["attention_mask"] == 0, -100)
         outputs = model(**inputs, use_cache=False)
         if outputs.logits.shape[:2] != labels.shape:
             raise AssertionError(
@@ -121,6 +119,7 @@ def _ppl(
             "dtype": str(next(model.parameters()).dtype),
             "inference_seconds": time.monotonic() - started,
             "mean_nll": mean_nll,
+            "prompt_contract": "text-only; image passed separately",
         },
     )
 

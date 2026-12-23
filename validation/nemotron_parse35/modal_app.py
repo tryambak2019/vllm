@@ -818,8 +818,9 @@ def run_reference_ppl(gpu_name: str) -> dict[str, Any]:
                 "ppl_tolerance": PPL_TOLERANCE,
                 "scoring": {
                     "dtype": "bfloat16",
-                    "image_token_id": 1,
-                    "image_tokens_excluded": True,
+                    "hf_prompt": "text-only; image passed separately",
+                    "vllm_prompt": "leading <pad> routing placeholder plus text",
+                    "vllm_placeholder_excluded": True,
                     "samples": 60,
                 },
             },
