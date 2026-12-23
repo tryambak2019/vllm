@@ -1,12 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ast
 import unittest
+from pathlib import Path
+from typing import Any
 
-from harness_controls import classify, public_execution
+HARNESS_DIR = Path(__file__).resolve().parent
+MODAL_APP = HARNESS_DIR / "modal_app.py"
+
+
+def _load_controls():
+    tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
+    functions = {"_classify", "_next_checks", "_public_execution"}
+    nodes = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == "_PUBLIC_EXECUTION_FIELDS"
+                for target in node.targets
+            ):
+                nodes.append(node)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and (
+            node.name in functions
+        ):
+            nodes.append(node)
+    namespace = {"Any": Any}
+    module = ast.Module(body=nodes, type_ignores=[])
+    exec(compile(module, str(MODAL_APP), "exec"), namespace)
+    return namespace
+
+
+CONTROLS = _load_controls()
+classify = CONTROLS["_classify"]
+public_execution = CONTROLS["_public_execution"]
 
 
 class HarnessControlsTest(unittest.TestCase):
+    def test_modal_entrypoint_has_no_local_module_imports(self):
+        local_modules = {path.stem for path in HARNESS_DIR.glob("*.py")}
+        tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
+        imported = {
+            alias.name.split(".", 1)[0]
+            for node in tree.body
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        imported.update(
+            node.module.split(".", 1)[0]
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module
+        )
+        self.assertFalse(imported & local_modules)
+
     def test_public_execution_drops_diagnostic_content(self):
         result = {
             "phase": "hf_reference",
