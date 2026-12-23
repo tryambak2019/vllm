@@ -633,7 +633,6 @@ def _new_run(
         "schema_version": 2,
         "run_id": run_id,
         "kind": kind,
-        "status": "error",
         "image": REGISTRY_IMAGE,
         "runtime_source_commit": RUNTIME_SOURCE_COMMIT,
         "harness_commit": HARNESS_COMMIT,

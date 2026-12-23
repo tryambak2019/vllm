@@ -191,7 +191,7 @@ case "$mode" in
     ;;
   get-results)
     ensure_modal_auth
-    destination=${2:-${MODAL_RESULTS_DIR:-"$PWD/modal-parse35-results"}}
+    destination=${2:-${MODAL_RESULTS_DIR:-"$worktree/../vllm-parse35-results"}}
     mkdir -p "$destination"
     "${modal[@]}" volume get "$results_volume" / "$destination"
     printf 'Evidence downloaded to %s\n' "$destination"

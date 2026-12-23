@@ -8,6 +8,7 @@ from typing import Any
 
 HARNESS_DIR = Path(__file__).resolve().parent
 MODAL_APP = HARNESS_DIR / "modal_app.py"
+RUN_MODAL = HARNESS_DIR / "run-modal.sh"
 
 
 def _load_controls():
@@ -37,6 +38,27 @@ public_execution = CONTROLS["_public_execution"]
 
 
 class HarnessControlsTest(unittest.TestCase):
+    def test_run_seed_does_not_claim_an_outcome(self):
+        tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_new_run"
+        )
+        keys = {
+            key.value
+            for node in ast.walk(function)
+            if isinstance(node, ast.Dict)
+            for key in node.keys
+            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+        }
+        self.assertNotIn("status", keys)
+
+    def test_results_download_does_not_dirty_the_worktree(self):
+        source = RUN_MODAL.read_text()
+        self.assertIn("$worktree/../vllm-parse35-results", source)
+        self.assertNotIn("$PWD/modal-parse35-results", source)
+
     def test_modal_image_packages_every_worker(self):
         tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
         assignment = next(
