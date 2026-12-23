@@ -146,6 +146,12 @@ class HarnessControlsTest(unittest.TestCase):
         self.assertNotIn("outputs.loss", source)
         self.assertIn('text=[case["prompt"]]', source)
         self.assertNotIn('text=["<pad>" + case["prompt"]]', source)
+        self.assertIn("add_special_tokens=False", source)
+
+    def test_vllm_reference_can_select_common_scoring_subset(self):
+        source = (HARNESS_DIR / "ppl_worker.py").read_text()
+        self.assertIn('"--skip-first-text-token"', source)
+        self.assertIn("logprobs = logprobs[1:]", source)
 
     def test_missing_checkpoint_loss_has_specific_rca(self):
         self.assertEqual(

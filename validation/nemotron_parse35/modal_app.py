@@ -818,9 +818,10 @@ def run_reference_ppl(gpu_name: str) -> dict[str, Any]:
                 "ppl_tolerance": PPL_TOLERANCE,
                 "scoring": {
                     "dtype": "bfloat16",
-                    "hf_prompt": "text-only; image passed separately",
+                    "hf_prompt": "text-only; no added special tokens",
                     "vllm_prompt": "leading <pad> routing placeholder plus text",
                     "vllm_placeholder_excluded": True,
+                    "first_text_token_excluded": True,
                     "samples": 60,
                 },
             },
@@ -847,6 +848,7 @@ def run_reference_ppl(gpu_name: str) -> dict[str, Any]:
                 str(run_dir / "ppl-vllm-off.json"),
                 "--mm-device-do-normalize",
                 "false",
+                "--skip-first-text-token",
             ],
             "vllm_on": [
                 "/usr/bin/python3",
@@ -859,6 +861,7 @@ def run_reference_ppl(gpu_name: str) -> dict[str, Any]:
                 str(run_dir / "ppl-vllm-on.json"),
                 "--mm-device-do-normalize",
                 "true",
+                "--skip-first-text-token",
             ],
         }
         phases = {

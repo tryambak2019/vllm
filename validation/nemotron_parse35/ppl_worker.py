@@ -67,6 +67,7 @@ def _ppl(
     dataset_dir: Path,
     cases: list[dict[str, Any]],
     device_normalize: bool,
+    skip_first_text_token: bool,
 ) -> tuple[float, int, dict[str, Any]]:
     from vllm import LLM, SamplingParams
     from vllm.inputs import TextPrompt
@@ -122,6 +123,8 @@ def _ppl(
             token_id, logprob = next(iter(item.items()))
             if token_id != IMAGE_TOKEN_ID:
                 logprobs.append(logprob.logprob)
+        if skip_first_text_token:
+            logprobs = logprobs[1:]
         nll_sum -= torch.tensor(logprobs, dtype=torch.float64).sum()
         n_tokens += len(logprobs)
         generated_token_ids.append(output.outputs[0].token_ids)
@@ -134,6 +137,7 @@ def _ppl(
         "inference_seconds": inference_seconds,
         "mm_device_do_normalize_requested": device_normalize,
         "mm_device_do_normalize_actual": actual_flag,
+        "first_text_token_scored": not skip_first_text_token,
         "generated_token_ids": generated_token_ids,
         "mean_nll": mean_nll,
     }
@@ -148,6 +152,7 @@ def main() -> None:
     parser.add_argument(
         "--mm-device-do-normalize", choices=("true", "false"), required=True
     )
+    parser.add_argument("--skip-first-text-token", action="store_true")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -155,7 +160,13 @@ def main() -> None:
     cases, manifest_sha256 = _load_cases(args.dataset_dir)
     started = time.monotonic()
     enabled = args.mm_device_do_normalize == "true"
-    ppl, tokens, details = _ppl(args.model_dir, args.dataset_dir, cases, enabled)
+    ppl, tokens, details = _ppl(
+        args.model_dir,
+        args.dataset_dir,
+        cases,
+        enabled,
+        args.skip_first_text_token,
+    )
     result = {
         "schema_version": 1,
         "status": "pass" if math.isfinite(ppl) else "error",

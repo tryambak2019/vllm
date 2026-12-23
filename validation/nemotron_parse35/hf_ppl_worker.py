@@ -86,6 +86,7 @@ def _ppl(
         inputs = processor(
             text=[case["prompt"]],
             images=[image],
+            add_special_tokens=False,
             padding=True,
             return_tensors="pt",
         )
@@ -119,7 +120,8 @@ def _ppl(
             "dtype": str(next(model.parameters()).dtype),
             "inference_seconds": time.monotonic() - started,
             "mean_nll": mean_nll,
-            "prompt_contract": "text-only; image passed separately",
+            "prompt_contract": "text-only; no added special tokens",
+            "first_text_token_scored": False,
         },
     )
 

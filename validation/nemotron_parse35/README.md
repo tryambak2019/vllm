@@ -24,8 +24,11 @@ not part of the upstream product PR.
   PPL default in `ppl_utils.py`.
 - Reference-PPL acceptance: the pinned Transformers model and both vLLM modes
   score the same tokens and cases, every pair differs by less than 1%, and the
-  two vLLM modes retain exact first-token parity. This isolated suite produces
-  the independent constant used by the upstream generation-PPL test.
+  two vLLM modes retain exact first-token parity. The comparison uses no added
+  tokenizer special tokens and excludes the first text token: vLLM can score it
+  from its visual-prefix logits, while the checkpoint's HF `forward()` slices
+  those logits away. This isolated suite produces the independent constant used
+  by the upstream generation-PPL test.
 - Output acceptance: the committed generation test compares 100 greedy BF16
   tokens and top-five log probabilities against the pinned Hugging Face model
   for ten copies of `paper-11.png`.
