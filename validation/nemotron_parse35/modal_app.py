@@ -122,6 +122,34 @@ def _tree_bytes(root: Path) -> int:
     return sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
 
 
+def _image_pixel_counts(paths: list[Path]) -> dict[str, int]:
+    probe = subprocess.run(
+        [
+            "/usr/bin/python3",
+            "-c",
+            (
+                "import json, sys\n"
+                "from PIL import Image\n"
+                "result = {}\n"
+                "for path in json.load(sys.stdin):\n"
+                "    with Image.open(path) as image:\n"
+                "        result[path] = image.width * image.height\n"
+                "json.dump(result, sys.stdout)\n"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        env=_subprocess_env(offline=True),
+        input=json.dumps([str(path) for path in paths]),
+        text=True,
+        timeout=2 * 60,
+    )
+    if probe.returncode:
+        detail = _redact(probe.stderr[-4000:])
+        raise RuntimeError(f"staged image inspection failed:\n{detail}")
+    return json.loads(probe.stdout)
+
+
 def _subprocess_env(*, offline: bool) -> dict[str, str]:
     sensitive = (
         "TOKEN",
@@ -354,8 +382,6 @@ def _gpu_compatibility() -> dict[str, Any]:
 
 
 def _staging_marker() -> dict[str, Any]:
-    from PIL import Image as PILImage
-
     model_marker = MODEL_DIR / ".parse35-model.json"
     dataset_marker = DATASET_MOUNT / ".parse35-dataset.json"
     cases = DATASET_MOUNT / "cases.json"
@@ -386,6 +412,7 @@ def _staging_marker() -> dict[str, Any]:
     if not isinstance(case_data, list) or len(case_data) != 60:
         raise RuntimeError("staged case count does not match the harness")
     total_bytes = 0
+    images = []
     dataset_root = DATASET_MOUNT.resolve()
     for case in case_data:
         image = (DATASET_MOUNT / case["image"]).resolve()
@@ -398,12 +425,13 @@ def _staging_marker() -> dict[str, Any]:
             raise RuntimeError(f"staged image exceeds byte limit: {image.name}")
         if _sha256(image) != case["image_sha256"]:
             raise RuntimeError(f"staged image failed integrity checks: {image.name}")
-        with PILImage.open(image) as decoded:
-            if decoded.width * decoded.height > MAX_STAGED_IMAGE_PIXELS:
-                raise RuntimeError(f"staged image exceeds pixel limit: {image.name}")
+        images.append(image)
         total_bytes += size
     if total_bytes > MAX_STAGED_DATASET_BYTES:
         raise RuntimeError("staged dataset exceeds its aggregate byte limit")
+    for image, pixels in _image_pixel_counts(images).items():
+        if pixels > MAX_STAGED_IMAGE_PIXELS:
+            raise RuntimeError(f"staged image exceeds pixel limit: {Path(image).name}")
     asset = ASSET_CACHE / "vllm_public_assets" / "paper-11.png"
     if not asset.exists() or dataset.get("generation_asset_sha256") != _sha256(asset):
         raise RuntimeError("staged generation asset failed integrity checks")

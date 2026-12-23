@@ -53,6 +53,15 @@ class HarnessControlsTest(unittest.TestCase):
         )
         self.assertFalse(imported & local_modules)
 
+    def test_modal_orchestrator_does_not_import_container_only_pillow(self):
+        tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
+        imported = {
+            node.module.split(".", 1)[0]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        self.assertNotIn("PIL", imported)
+
     def test_public_execution_drops_diagnostic_content(self):
         result = {
             "phase": "hf_reference",
