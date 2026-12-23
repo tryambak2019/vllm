@@ -72,6 +72,7 @@ image = modal.Image.from_registry(
         "VLLM_ASSETS_CACHE": str(ASSET_CACHE),
         "VLLM_IMAGE": REGISTRY_IMAGE,
         "VLLM_SOURCE_COMMIT": SOURCE_COMMIT,
+        "VLLM_TEST_NEMOTRON_PARSE35_MODEL": str(MODEL_DIR),
     }
 )
 model_volume = modal.Volume.from_name(

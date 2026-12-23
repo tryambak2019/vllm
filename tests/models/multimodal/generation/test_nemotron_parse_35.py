@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HF generation parity for Nemotron Parse 3.5."""
 
+import os
+
 import pytest
 from transformers import AutoModel
 
@@ -13,7 +15,8 @@ from vllm.logprobs import Logprob, SampleLogprobs
 from ....conftest import HfRunner, PromptImageInput, VllmRunner
 from .test_nemotron_parse import mask_bbox_tokens
 
-MODEL = "nvidia/Nemotron-3.5-Parse"
+MODEL_ID = "nvidia/Nemotron-3.5-Parse"
+MODEL = os.environ.get("VLLM_TEST_NEMOTRON_PARSE35_MODEL", MODEL_ID)
 MODEL_REVISION = "c06ae3d0360b0c7ad02dd2c8ca678eb8d379f423"
 PROMPT = (
     "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
@@ -66,8 +69,10 @@ def test_model(
     dtype: str,
     num_logprobs: int,
 ) -> None:
-    model_info = HF_EXAMPLE_MODELS.get_hf_info("RadioMBartPrefixForCausalLM")
-    model_info.check_available_online(on_fail="skip")
+    revision = MODEL_REVISION if MODEL == MODEL_ID else None
+    if revision is not None:
+        model_info = HF_EXAMPLE_MODELS.get_hf_info("RadioMBartPrefixForCausalLM")
+        model_info.check_available_online(on_fail="skip")
 
     image = ImageAsset("paper-11").pil_image_ext(ext="png").convert("RGB")
     prompts = [PROMPT] * 10
@@ -76,7 +81,7 @@ def test_model(
 
     with vllm_runner(
         MODEL,
-        revision=MODEL_REVISION,
+        revision=revision,
         dtype=dtype,
         max_model_len=16384,
         enable_chunked_prefill=True,
@@ -95,7 +100,7 @@ def test_model(
 
     with hf_runner(
         MODEL,
-        revision=MODEL_REVISION,
+        revision=revision,
         dtype=dtype,
         auto_cls=AutoModel,
         trust_remote_code=True,
