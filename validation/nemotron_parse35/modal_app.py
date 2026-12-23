@@ -309,6 +309,8 @@ def _classify(result: dict[str, Any]) -> str:
         return "prompt_logprob_contract"
     if "error loading model" in text or "failed to load" in text:
         return "checkpoint_load_error"
+    if "unrecognized configuration class" in text:
+        return "checkpoint_loader_contract"
     if "mismatched token" in text or "logprobs not close" in text:
         return "output_parity_mismatch"
     return "test_execution_error"
@@ -344,6 +346,10 @@ def _next_checks(classification: str) -> list[str]:
         "checkpoint_load_error": [
             "confirm the pinned model and executable-module hashes",
             "reproduce the load in the networkless CPU verifier",
+        ],
+        "checkpoint_loader_contract": [
+            "compare the worker AutoModel class with config.json auto_map",
+            "confirm trust_remote_code resolves the pinned model implementation",
         ],
     }
     return checks.get(
@@ -416,6 +422,11 @@ def _staging_marker() -> dict[str, Any]:
         or not model.get("remote_code_sha256")
     ):
         raise RuntimeError("staged model revision does not match the harness")
+    checkpoint_config = json.loads((MODEL_DIR / "config.json").read_text())
+    if checkpoint_config.get("auto_map", {}).get("AutoModel") != (
+        "hf_nemotron_parse_modeling.NemotronParseForConditionalGeneration"
+    ):
+        raise RuntimeError("staged model AutoModel contract does not match the harness")
     actual_code = {
         path.name: _sha256(path) for path in sorted(MODEL_DIR.glob("hf_*.py"))
     }

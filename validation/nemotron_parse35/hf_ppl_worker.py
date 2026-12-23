@@ -14,7 +14,7 @@ from typing import Any
 
 import torch
 from PIL import Image
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoModel, AutoProcessor
 
 IMAGE_TOKEN_ID = 1
 
@@ -71,7 +71,7 @@ def _ppl(
     processor = AutoProcessor.from_pretrained(
         model_dir, trust_remote_code=True, local_files_only=True
     )
-    model = AutoModelForImageTextToText.from_pretrained(
+    model = AutoModel.from_pretrained(
         model_dir,
         dtype=torch.bfloat16,
         trust_remote_code=True,

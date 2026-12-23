@@ -119,6 +119,29 @@ class HarnessControlsTest(unittest.TestCase):
             "output_parity_mismatch",
         )
 
+    def test_transformers_loader_contract_has_specific_rca(self):
+        self.assertEqual(
+            classify(
+                {
+                    "_diagnostic_tail": [
+                        "Unrecognized configuration class NemotronParseConfig"
+                    ]
+                }
+            ),
+            "checkpoint_loader_contract",
+        )
+
+    def test_reference_worker_uses_checkpoint_auto_map_class(self):
+        worker = ast.parse((HARNESS_DIR / "hf_ppl_worker.py").read_text())
+        transformer_imports = {
+            alias.name
+            for node in worker.body
+            if isinstance(node, ast.ImportFrom) and node.module == "transformers"
+            for alias in node.names
+        }
+        self.assertIn("AutoModel", transformer_imports)
+        self.assertNotIn("AutoModelForImageTextToText", transformer_imports)
+
 
 if __name__ == "__main__":
     unittest.main()
