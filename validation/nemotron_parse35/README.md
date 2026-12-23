@@ -6,7 +6,8 @@ not part of the upstream product PR.
 
 ## Grounded configuration
 
-- Source: the exact branch commit built and attested by GitHub Actions.
+- Runtime: the immutable image and source commit in `runtime-image.json`.
+- Harness: the clean local commit and SHA-256 of the archived harness tree.
 - Model: `nvidia/Nemotron-3.5-Parse` at
   `c06ae3d0360b0c7ad02dd2c8ca678eb8d379f423`.
 - PPL inputs: all 60 rows of
@@ -36,20 +37,30 @@ Parse quality metric. The recorded elapsed times are diagnostic. Publishable
 throughput claims require the separate document-batch workload, warmups, and
 repeated samples on explicitly named hardware.
 
-## Cached build and execution stages
+## Split build and execution stages
 
-The GitHub workflow pushes four independently recoverable targets:
+The harness and vLLM runtime have separate provenance. Modal uploads
+`modal_app.py` as its entrypoint and copies the four worker scripts explicitly
+to `/opt/nemotron-parse35`; none are loaded from an incidental repository copy
+inside the runtime image. Harness-only changes therefore run a lightweight
+compile, unit, locked-image, and provenance workflow while reusing the runtime
+digest in `runtime-image.json`.
+
+When product or runtime inputs change, the GitHub workflow pushes four
+independently recoverable targets:
 
 1. dependency `base`;
 2. current-source `build` wheel;
 3. `test-deps`;
 4. the final `test` image.
 
-Each target has a `mode=max` GHCR registry cache, so a later run imports the
-last successful layers even on a fresh GitHub-hosted runner. The final image is
-published with SBOM and provenance and is imported into Modal only by its
-runnable Linux/AMD64 digest. Model/dataset inputs and results use separate
-versioned Modal Volumes, so rerunning a GPU stage does not redownload inputs.
+Each runtime target has a `mode=max` GHCR registry cache, so a later runtime
+build imports the last successful layers even on a fresh GitHub-hosted runner.
+The final runtime image is published with SBOM and provenance and is imported
+into Modal only by its runnable Linux/AMD64 digest. Updating the checked-in
+runtime lock is an explicit review step. Model/dataset inputs and results use
+separate versioned Modal Volumes, so rerunning a GPU stage does not redownload
+inputs.
 
 After pushing the branch and making its GHCR package public:
 
@@ -67,10 +78,10 @@ validation/nemotron_parse35/run-modal.sh get-results
 ```
 
 `preflight`, `stage`, `status`, `wait-image`, and `get-results` do not allocate
-a GPU. The launcher refuses a dirty or different local commit, a mutable image
-tag, and GPU execution without the approval environment variable. Billed GPU
-runs use Modal's detached mode, so a local client disconnect does not stop the
-remote experiment.
+a GPU. The launcher refuses a dirty harness, runtime changes after the locked
+source commit, a mutable image reference, and GPU execution without the
+approval environment variable. Billed GPU runs use Modal's detached mode, so
+a local client disconnect does not stop the remote experiment.
 
 ## Security, logs, and RCA
 
@@ -87,7 +98,8 @@ generation asset are rehashed before a GPU allocation.
 
 Every GPU run writes a unique directory to the private results Volume:
 
-- `config.json`: immutable image/source/input identities, runtime, and GPU;
+- `config.json`: immutable image, runtime source, harness, input, and GPU
+  identities;
 - bounded, redacted private per-stage logs capped at 20 MiB;
 - `ppl-false.json` and `ppl-true.json`: PPL, token/sample counts, timings,
   versions, effective flag, and generated-token evidence;

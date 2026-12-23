@@ -37,6 +37,29 @@ public_execution = CONTROLS["_public_execution"]
 
 
 class HarnessControlsTest(unittest.TestCase):
+    def test_modal_image_packages_every_worker(self):
+        tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
+        assignment = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "HARNESS_FILES"
+                for target in node.targets
+            )
+        )
+        packaged = set(ast.literal_eval(assignment.value))
+        self.assertEqual(
+            packaged,
+            {
+                "download_inputs.py",
+                "hf_ppl_worker.py",
+                "ppl_worker.py",
+                "stage_inputs.py",
+            },
+        )
+        self.assertTrue(all((HARNESS_DIR / name).is_file() for name in packaged))
+
     def test_modal_entrypoint_has_no_local_module_imports(self):
         local_modules = {path.stem for path in HARNESS_DIR.glob("*.py")}
         tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))

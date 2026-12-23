@@ -30,7 +30,13 @@ HF_HOME = MODEL_MOUNT / "hf-cache"
 DATASET_MOUNT = Path("/dataset")
 ASSET_CACHE = DATASET_MOUNT / "assets"
 RESULTS_MOUNT = Path("/results")
-HARNESS_DIR = Path("/vllm-workspace/validation/nemotron_parse35")
+HARNESS_DIR = Path("/opt/nemotron-parse35")
+HARNESS_FILES = (
+    "download_inputs.py",
+    "hf_ppl_worker.py",
+    "ppl_worker.py",
+    "stage_inputs.py",
+)
 PPL_WORKER = HARNESS_DIR / "ppl_worker.py"
 HF_PPL_WORKER = HARNESS_DIR / "hf_ppl_worker.py"
 GENERATION_TEST = "tests/models/multimodal/generation/test_nemotron_parse_35.py"
@@ -56,10 +62,12 @@ _PUBLIC_EXECUTION_FIELDS = (
 
 try:
     REGISTRY_IMAGE = os.environ["VLLM_IMAGE"]
-    SOURCE_COMMIT = os.environ["VLLM_SOURCE_COMMIT"]
+    RUNTIME_SOURCE_COMMIT = os.environ["VLLM_RUNTIME_SOURCE_COMMIT"]
+    HARNESS_COMMIT = os.environ["VLLM_HARNESS_COMMIT"]
+    HARNESS_SHA256 = os.environ["VLLM_HARNESS_SHA256"]
 except KeyError as error:
     raise RuntimeError(
-        "VLLM_IMAGE and VLLM_SOURCE_COMMIT must be set by run-modal.sh"
+        "runtime image and harness provenance must be set by run-modal.sh"
     ) from error
 
 
@@ -70,8 +78,12 @@ def _is_lower_hex(value: str, length: int) -> bool:
 image_name, separator, image_digest = REGISTRY_IMAGE.rpartition("@sha256:")
 if not image_name or not separator or not _is_lower_hex(image_digest, 64):
     raise ValueError("VLLM_IMAGE must be an immutable registry digest")
-if not _is_lower_hex(SOURCE_COMMIT, 40):
-    raise ValueError("VLLM_SOURCE_COMMIT must be a full Git commit")
+if not _is_lower_hex(RUNTIME_SOURCE_COMMIT, 40):
+    raise ValueError("VLLM_RUNTIME_SOURCE_COMMIT must be a full Git commit")
+if not _is_lower_hex(HARNESS_COMMIT, 40):
+    raise ValueError("VLLM_HARNESS_COMMIT must be a full Git commit")
+if not _is_lower_hex(HARNESS_SHA256, 64):
+    raise ValueError("VLLM_HARNESS_SHA256 must be a SHA-256 digest")
 
 image = modal.Image.from_registry(
     REGISTRY_IMAGE,
@@ -83,10 +95,18 @@ image = modal.Image.from_registry(
         "HF_HOME": str(HF_HOME),
         "VLLM_ASSETS_CACHE": str(ASSET_CACHE),
         "VLLM_IMAGE": REGISTRY_IMAGE,
-        "VLLM_SOURCE_COMMIT": SOURCE_COMMIT,
+        "VLLM_RUNTIME_SOURCE_COMMIT": RUNTIME_SOURCE_COMMIT,
+        "VLLM_HARNESS_COMMIT": HARNESS_COMMIT,
+        "VLLM_HARNESS_SHA256": HARNESS_SHA256,
         "VLLM_TEST_NEMOTRON_PARSE35_MODEL": str(MODEL_DIR),
     }
 )
+for local_name in HARNESS_FILES:
+    image = image.add_local_file(
+        Path(__file__).with_name(local_name),
+        str(HARNESS_DIR / local_name),
+        copy=True,
+    )
 model_volume = modal.Volume.from_name(
     "vllm-parse35-models", create_if_missing=True, version=2
 )
@@ -598,7 +618,9 @@ def _new_run(
         "kind": kind,
         "status": "error",
         "image": REGISTRY_IMAGE,
-        "source_commit": SOURCE_COMMIT,
+        "runtime_source_commit": RUNTIME_SOURCE_COMMIT,
+        "harness_commit": HARNESS_COMMIT,
+        "harness_sha256": HARNESS_SHA256,
         "model": marker["model"],
         "dataset": marker["dataset"],
         "gpu_requested": gpu_name,

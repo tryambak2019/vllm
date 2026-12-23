@@ -1,0 +1,5 @@
+{
+  "image": "ghcr.io/tryambak2019/vllm-nemotron-parse35@sha256:e054485a64db4f4b12e7808e20af9e96e01ccf6412d7e0c76f2e6f85520ad454",
+  "source_commit": "9702480f6e355a67b63ed514476842e2f918dc84",
+  "workflow_run": "https://github.com/tryambak2019/vllm/actions/runs/51381424483"
+}

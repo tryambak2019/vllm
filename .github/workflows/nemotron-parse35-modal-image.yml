@@ -1,7 +1,13 @@
-name: Build Nemotron Parse 3.5 validation image
+name: Validate Nemotron Parse 3.5 harness and runtime image
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_runtime:
+        description: Rebuild the pinned vLLM runtime image
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - issue-72871-nemotron-parse35-device-normalize
@@ -22,7 +28,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: nemotron-parse35-image-${{ github.ref }}
@@ -35,9 +40,115 @@ env:
   DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      runtime_changed: ${{ steps.detect.outputs.runtime_changed }}
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect runtime-image inputs
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+          REBUILD_RUNTIME: ${{ inputs.rebuild_runtime }}
+        run: |
+          set -euo pipefail
+          if [[ "$REBUILD_RUNTIME" == true ]]; then
+            changed=true
+          elif [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || \
+               [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            changed=true
+          elif git diff --quiet "$BEFORE"..HEAD -- \
+            CMakeLists.txt cmake csrc docker/Dockerfile pyproject.toml \
+            requirements rust setup.py \
+            tests/models/multimodal/generation/test_nemotron_parse_35.py \
+            tools vllm; then
+            changed=false
+          else
+            changed=true
+          fi
+          echo "runtime_changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "Runtime image rebuild required: $changed"
+
+  harness:
+    needs: changes
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out harness
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test the standalone harness bundle
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q validation/nemotron_parse35
+          python3 validation/nemotron_parse35/test_harness_controls.py
+
+      - name: Verify the locked runtime boundary
+        if: needs.changes.outputs.runtime_changed == 'false'
+        env:
+          LOCK: validation/nemotron_parse35/runtime-image.json
+        run: |
+          set -euo pipefail
+          image="$(jq -er '.image' "$LOCK")"
+          source="$(jq -er '.source_commit' "$LOCK")"
+          [[ "$image" =~ @sha256:[0-9a-f]{64}$ ]]
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$source" HEAD
+          git diff --quiet "$source"..HEAD -- \
+            CMakeLists.txt cmake csrc docker/Dockerfile pyproject.toml \
+            requirements rust setup.py \
+            tests/models/multimodal/generation/test_nemotron_parse_35.py \
+            tools vllm
+          repository="${image#ghcr.io/}"
+          repository="${repository%@sha256:*}"
+          digest="sha256:${image##*@sha256:}"
+          token="$(curl -fsSL \
+            "https://ghcr.io/token?scope=repository:$repository:pull" | \
+            jq -er '.token')"
+          curl -fsSL -o /dev/null \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+            "https://ghcr.io/v2/$repository/manifests/$digest"
+
+      - name: Record standalone harness provenance
+        run: |
+          set -euo pipefail
+          harness_sha256="$(git archive HEAD validation/nemotron_parse35 | \
+            sha256sum | cut -d ' ' -f1)"
+          jq -n \
+            --arg harness_commit "$GITHUB_SHA" \
+            --arg harness_sha256 "$harness_sha256" \
+            --slurpfile runtime validation/nemotron_parse35/runtime-image.json \
+            '{
+              schema_version: 1,
+              harness_commit: $harness_commit,
+              harness_sha256: $harness_sha256,
+              runtime: $runtime[0]
+            }' > harness-provenance.json
+
+      - name: Upload harness provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nemotron-parse35-harness-${{ github.sha }}
+          path: harness-provenance.json
+          if-no-files-found: error
+          retention-days: 30
+
   build:
+    needs: [changes, harness]
+    if: needs.changes.outputs.runtime_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Check out source and harness
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
