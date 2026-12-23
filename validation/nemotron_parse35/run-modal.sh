@@ -10,7 +10,7 @@ readonly worktree
 readonly workflow_file='nemotron-parse35-modal-image.yml'
 readonly results_volume='vllm-parse35-results'
 poll_seconds=${GITHUB_POLL_SECONDS:-15}
-modal=(uvx --from modal==1.7.1 --with regex modal)
+modal=(uvx --from modal==1.7.1 modal)
 
 usage() {
   cat <<'EOF'

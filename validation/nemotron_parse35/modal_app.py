@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import modal
-import regex as re
 
 APP_NAME = "vllm-nemotron-parse35-validation"
 MODEL_ID = "nvidia/Nemotron-3.5-Parse"
@@ -50,9 +49,16 @@ except KeyError as error:
     raise RuntimeError(
         "VLLM_IMAGE and VLLM_SOURCE_COMMIT must be set by run-modal.sh"
     ) from error
-if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", REGISTRY_IMAGE):
+
+
+def _is_lower_hex(value: str, length: int) -> bool:
+    return len(value) == length and all(char in "0123456789abcdef" for char in value)
+
+
+image_name, separator, image_digest = REGISTRY_IMAGE.rpartition("@sha256:")
+if not image_name or not separator or not _is_lower_hex(image_digest, 64):
     raise ValueError("VLLM_IMAGE must be an immutable registry digest")
-if not re.fullmatch(r"[0-9a-f]{40}", SOURCE_COMMIT):
+if not _is_lower_hex(SOURCE_COMMIT, 40):
     raise ValueError("VLLM_SOURCE_COMMIT must be a full Git commit")
 
 image = modal.Image.from_registry(
