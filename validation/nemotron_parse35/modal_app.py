@@ -27,7 +27,6 @@ from harness_controls import (
 from harness_controls import (
     public_execution as _public_execution,
 )
-from PIL import Image as PILImage
 
 APP_NAME = "vllm-nemotron-parse35-validation"
 MODEL_ID = "nvidia/Nemotron-3.5-Parse"
@@ -288,6 +287,8 @@ def _gpu_compatibility() -> dict[str, Any]:
 
 
 def _staging_marker() -> dict[str, Any]:
+    from PIL import Image as PILImage
+
     model_marker = MODEL_DIR / ".parse35-model.json"
     dataset_marker = DATASET_MOUNT / ".parse35-dataset.json"
     cases = DATASET_MOUNT / "cases.json"
