@@ -132,7 +132,8 @@ class HarnessControlsTest(unittest.TestCase):
         )
 
     def test_reference_worker_uses_checkpoint_auto_map_class(self):
-        worker = ast.parse((HARNESS_DIR / "hf_ppl_worker.py").read_text())
+        source = (HARNESS_DIR / "hf_ppl_worker.py").read_text()
+        worker = ast.parse(source)
         transformer_imports = {
             alias.name
             for node in worker.body
@@ -141,6 +142,21 @@ class HarnessControlsTest(unittest.TestCase):
         }
         self.assertIn("AutoModel", transformer_imports)
         self.assertNotIn("AutoModelForImageTextToText", transformer_imports)
+        self.assertIn("torch.nn.functional.cross_entropy", source)
+        self.assertNotIn("outputs.loss", source)
+
+    def test_missing_checkpoint_loss_has_specific_rca(self):
+        self.assertEqual(
+            classify(
+                {
+                    "_diagnostic_tail": [
+                        "AttributeError: 'NoneType' object has no attribute 'to'",
+                        "nll_sum += outputs.loss.to(torch.float32)",
+                    ]
+                }
+            ),
+            "checkpoint_loss_contract",
+        )
 
 
 if __name__ == "__main__":

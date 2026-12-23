@@ -311,6 +311,8 @@ def _classify(result: dict[str, Any]) -> str:
         return "checkpoint_load_error"
     if "unrecognized configuration class" in text:
         return "checkpoint_loader_contract"
+    if "outputs.loss" in text or "nonetype" in text and "loss" in text:
+        return "checkpoint_loss_contract"
     if "mismatched token" in text or "logprobs not close" in text:
         return "output_parity_mismatch"
     return "test_execution_error"
@@ -350,6 +352,10 @@ def _next_checks(classification: str) -> list[str]:
         "checkpoint_loader_contract": [
             "compare the worker AutoModel class with config.json auto_map",
             "confirm trust_remote_code resolves the pinned model implementation",
+        ],
+        "checkpoint_loss_contract": [
+            "inspect the pinned model forward output for logits and loss fields",
+            "compute shifted-token cross-entropy directly when loss is absent",
         ],
     }
     return checks.get(

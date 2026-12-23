@@ -95,9 +95,21 @@ def _ppl(
         inputs = inputs.to("cuda")
         input_ids = inputs["input_ids"]
         labels = input_ids.masked_fill(input_ids == IMAGE_TOKEN_ID, -100)
-        outputs = model(**inputs, labels=labels)
-        num_loss_tokens = int((labels[:, 1:] != -100).sum())
-        nll_sum += outputs.loss.to(torch.float32).cpu() * num_loss_tokens
+        outputs = model(**inputs, use_cache=False)
+        if outputs.logits.shape[:2] != labels.shape:
+            raise AssertionError(
+                f"logit/label shape mismatch: {outputs.logits.shape[:2]} != "
+                f"{labels.shape}"
+            )
+        shift_labels = labels[:, 1:]
+        loss_sum = torch.nn.functional.cross_entropy(
+            outputs.logits[:, :-1].to(torch.float32).flatten(0, 1),
+            shift_labels.flatten(),
+            ignore_index=-100,
+            reduction="sum",
+        )
+        num_loss_tokens = int((shift_labels != -100).sum())
+        nll_sum += loss_sum.cpu()
         n_tokens += num_loss_tokens
 
     mean_nll = float(nll_sum / n_tokens)
