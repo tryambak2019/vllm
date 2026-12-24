@@ -1,6 +1,11 @@
 name: Build Cohere2 Vision G4 validation image
 
 on:
+  push:
+    branches:
+      - issue-72871-cohere2-vision-b300-validation
+    paths:
+      - .github/workflows/cohere2-vision-g4-image.yml
   workflow_dispatch:
 
 permissions:

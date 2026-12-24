@@ -32,8 +32,11 @@ and NVIDIA's [compute capability table](https://developer.nvidia.com/cuda/gpus).
 - Make the GHCR validation package readable without a credential. The GPU
   host pulls the immutable digest before launching an offline container; it
   receives no registry or Hugging Face token.
-- Run the `Build Cohere2 Vision G4 validation image` workflow manually. It
-  builds the exact product commit for CUDA 13.2 and SM 12.0. Download its
+- The `Build Cohere2 Vision G4 validation image` workflow starts on a push
+  that changes its workflow file on this validation branch. GitHub requires
+  a workflow file on the default branch for manual dispatch, so a branch-only
+  workflow uses this push trigger. It builds the exact product commit for CUDA
+  13.2 and SM 12.0. Download its
   `image-provenance.json` artifact. The launcher checks the image digest,
   product commit, architecture, workflow URL, and scorer/runner hashes.
 
