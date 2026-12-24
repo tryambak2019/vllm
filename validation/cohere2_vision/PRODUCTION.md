@@ -34,31 +34,33 @@ SM 10.3. The [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus),
 [Cohere model card](https://huggingface.co/CohereLabs/command-a-vision-07-2025)
 describe these hardware and visual token requirements.
 
-The first GPU stage loads the full 112B checkpoint twice and runs the same
-first dataset image and user question with normalization off, then on. It
-generates up to 32 tokens per variant and records both input hashes, generated
-tokens, text, load time, and elapsed time. It does not calculate PPL or load a
-Transformers reference model. After explicit GPU approval, run:
+The first GPU run loads the full 112B checkpoint with normalization off, runs
+the first dataset image and user question, then scores that image's PPL smoke
+case using the already loaded model. It repeats both steps with normalization
+on. After both variants succeed, it checks that the two inference inputs match,
+loads the Transformers reference, and finishes the one-image PPL comparison.
+Each completed variant is saved, so a retry skips it. Full 60-image PPL remains
+separate. After explicit GPU approval, run:
 
 ```bash
-VLLM_MODAL_GPU_APPROVED=1 validation/cohere2_vision/run-production.sh inference
+VLLM_MODAL_GPU_APPROVED=1 \
+  validation/cohere2_vision/run-production.sh inference-smoke
 validation/cohere2_vision/run-production.sh results /path/to/results
 ```
 
-Only after a reviewer requests PPL, run either of these separately:
+If only image inference is wanted, `inference` stops after both variants and
+does not compute PPL. After a reviewer requests full PPL, run it separately:
 
 ```bash
-VLLM_MODAL_GPU_APPROVED=1 VLLM_PPL_REVIEWER_REQUESTED=1 \
-  validation/cohere2_vision/run-production.sh ppl-smoke
 VLLM_MODAL_GPU_APPROVED=1 VLLM_PPL_REVIEWER_REQUESTED=1 \
   validation/cohere2_vision/run-production.sh ppl-full
 ```
 
-PPL smoke scores the first image; PPL full scores all 60. Each phase writes
-per-image results to a persistent Modal volume. A later run can continue from
-completed images. A run ID hashes the image digest, product and input
-revisions, scoring code, and context setting, so a changed build cannot reuse
-stale scores. The phases are vLLM with normalization on and off,
+PPL full scores all 60. Each phase writes per-image results to a persistent
+Modal volume. A later run can continue from completed images. A run ID hashes
+the image digest, product and input revisions, scoring code, and context
+setting, so a changed build cannot reuse stale scores. The phases are vLLM
+with normalization on and off,
 and the Transformers reference. A final phase checks both vLLM PPL values
 against the reference with the existing 1% tolerance.
 

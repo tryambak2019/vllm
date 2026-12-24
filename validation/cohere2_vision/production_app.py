@@ -187,11 +187,18 @@ def _classify(phase: dict) -> str:
 def validate(mode: str) -> dict:
     phases = {
         "inference": ("inference-off", "inference-on", "inference-summary"),
+        "inference-smoke": (
+            "combined-off",
+            "combined-on",
+            "inference-summary",
+            "transformers",
+            "summary",
+        ),
         "ppl-smoke": ("vllm-on", "vllm-off", "transformers", "summary"),
         "ppl-full": ("vllm-on", "vllm-off", "transformers", "summary"),
     }
     if mode not in phases:
-        raise ValueError("mode must be inference, ppl-smoke, or ppl-full")
+        raise ValueError("invalid validation mode")
     marker = json.loads((CACHE / "production-stage.json").read_text())
     if any(
         marker.get(key) != value
@@ -289,7 +296,7 @@ def validate(mode: str) -> dict:
 
 
 @app.local_entrypoint()
-def main(mode: str = "inference") -> None:
+def main(mode: str = "inference-smoke") -> None:
     if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
         raise RuntimeError("GPU allocation requires VLLM_MODAL_GPU_APPROVED=1")
     if mode.startswith("ppl-") and os.environ.get("VLLM_PPL_REVIEWER_REQUESTED") != "1":

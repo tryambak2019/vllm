@@ -82,7 +82,7 @@ def make_vllm(normalized):
     )
 
 
-def infer_vllm(processor, normalized):
+def infer_vllm(processor, normalized, model=None, load_seconds=None):
     name = f"inference-{normalized}.json"
     path = RESULTS / name
     if path.exists():
@@ -92,9 +92,12 @@ def infer_vllm(processor, normalized):
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "image_sha256": hashlib.sha256(image.tobytes()).hexdigest(),
     }
-    started = time.monotonic()
-    model = make_vllm(normalized)
-    load_seconds = time.monotonic() - started
+    if model is None:
+        load_started = time.monotonic()
+        model = make_vllm(normalized)
+        load_seconds = time.monotonic() - load_started
+    assert load_seconds is not None
+    inference_started = time.monotonic()
     output = model.generate(
         {"prompt": prompt, "multi_modal_data": {"image": image}},
         SamplingParams(temperature=0, max_tokens=32),
@@ -107,7 +110,7 @@ def infer_vllm(processor, normalized):
         **input_identity,
         "mm_device_do_normalize": normalized,
         "load_seconds": load_seconds,
-        "elapsed_seconds": time.monotonic() - started,
+        "elapsed_seconds": load_seconds + time.monotonic() - inference_started,
         "prompt_tokens": len(output.prompt_token_ids),
         "generated_token_ids": generated.token_ids,
         "generated_text": generated.text,
@@ -117,12 +120,14 @@ def infer_vllm(processor, normalized):
     return result
 
 
-def score_vllm(processor, samples, normalized):
+def score_vllm(processor, samples, normalized, model=None):
     name = f"vllm-{normalized}.json"
     state = load_state(name, samples)
     if len(state) >= len(samples):
         return state
-    model = make_vllm(normalized)
+    owns_model = model is None
+    if owns_model:
+        model = make_vllm(normalized)
     params = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0)
     for index, (prompt, image) in enumerate(samples):
         if index < len(state):
@@ -150,9 +155,25 @@ def score_vllm(processor, samples, normalized):
         )
         save(name, state)
         print(f"{name} {index + 1}/{len(samples)}", flush=True)
+    if owns_model:
+        del model
+        torch.accelerator.empty_cache()
+    return state
+
+
+def infer_and_score_smoke(processor, normalized):
+    samples = list(inputs(processor, 1))
+    inference_exists = (RESULTS / f"inference-{normalized}.json").exists()
+    scores_exist = len(load_state(f"vllm-{normalized}.json", samples)) >= 1
+    if inference_exists and scores_exist:
+        return
+    load_started = time.monotonic()
+    model = make_vllm(normalized)
+    load_seconds = time.monotonic() - load_started
+    infer_vllm(processor, normalized, model, load_seconds)
+    score_vllm(processor, samples, normalized, model)
     del model
     torch.accelerator.empty_cache()
-    return state
 
 
 def score_hf(processor, config, samples):
@@ -210,7 +231,7 @@ def ppl(values):
 
 
 def main(mode, phase):
-    assert mode in ("inference", "ppl-smoke", "ppl-full")
+    assert mode in ("inference", "inference-smoke", "ppl-smoke", "ppl-full")
     processor = AutoProcessor.from_pretrained(
         MODEL, revision=REVISION, local_files_only=True
     )
@@ -218,14 +239,10 @@ def main(mode, phase):
     processor.patch_size = config.vision_config.image_size // (
         config.vision_config.patch_size * config.downsample_factor
     )
-    if mode == "inference":
-        if phase == "inference-on":
-            infer_vllm(processor, True)
-            return
-        if phase == "inference-off":
-            infer_vllm(processor, False)
-            return
-        assert phase == "inference-summary"
+    if mode == "inference-smoke" and phase in ("combined-off", "combined-on"):
+        infer_and_score_smoke(processor, phase == "combined-on")
+        return
+    if mode in ("inference", "inference-smoke") and phase == "inference-summary":
         on = json.loads((RESULTS / "inference-True.json").read_text())
         off = json.loads((RESULTS / "inference-False.json").read_text())
         for key in ("prompt_sha256", "image_sha256"):
@@ -233,7 +250,15 @@ def main(mode, phase):
                 raise RuntimeError(f"inference inputs differ: {key}")
         save("inference-result.json", {"on": on, "off": off})
         return
-    samples = list(inputs(processor, 1 if mode == "ppl-smoke" else 60))
+    if mode == "inference":
+        if phase == "inference-on":
+            infer_vllm(processor, True)
+            return
+        if phase == "inference-off":
+            infer_vllm(processor, False)
+            return
+        raise ValueError(f"unexpected inference phase: {phase}")
+    samples = list(inputs(processor, 60 if mode == "ppl-full" else 1))
     if phase == "vllm-on":
         score_vllm(processor, samples, True)
         return

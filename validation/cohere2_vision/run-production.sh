@@ -36,7 +36,7 @@ case ${1:-} in
     cd "$worktree"
     uvx --from modal==1.7.1 modal run "$script_dir/production_app.py::stage_model"
     ;;
-  inference|ppl-smoke|ppl-full)
+  inference|inference-smoke|ppl-smoke|ppl-full)
     [[ ${VLLM_IMAGE:-} =~ ^ghcr\.io/tryambak2019/vllm-cohere2-vision@sha256:[0-9a-f]{64}$ ]] || {
       echo 'Set VLLM_IMAGE to the runnable digest in the build artifact' >&2
       exit 1
@@ -53,7 +53,7 @@ case ${1:-} in
     uvx --from modal==1.7.1 modal run "$script_dir/production_app.py::main" --mode "$1"
     ;;
   *)
-    echo 'Usage: run-production.sh {stage|inference|ppl-smoke|ppl-full|results [directory]}' >&2
+    echo 'Usage: run-production.sh {stage|inference|inference-smoke|ppl-smoke|ppl-full|results [directory]}' >&2
     exit 1
     ;;
 esac
