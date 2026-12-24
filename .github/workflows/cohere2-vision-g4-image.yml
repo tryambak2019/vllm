@@ -1,0 +1,246 @@
+name: Build Cohere2 Vision G4 validation image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cohere2-vision-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision
+  PRODUCT_COMMIT: 1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb
+  MODEL_REVISION: e1016a8105950a626e7dd91b0a3030f7ae522411
+  DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out validation harness
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Pin product code independently so harness edits reuse all product layers.
+      - name: Check out product commit
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ env.PRODUCT_COMMIT }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify product commit
+        working-directory: product
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Checkpoint dependency foundation
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: product
+          file: product/docker/Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-g4-base-${{ env.PRODUCT_COMMIT }}
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-base,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            torch_cuda_arch_list=12.0
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after base checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint product wheel
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: product
+          file: product/docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-g4-wheel-${{ env.PRODUCT_COMMIT }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=12.0
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after wheel checkpoint
+        run: docker buildx prune --all --force
+
+      - name: Checkpoint test dependencies
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: product
+          file: product/docker/Dockerfile
+          target: test-deps
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-g4-test-deps-${{ env.PRODUCT_COMMIT }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-test-deps
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=12.0
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk before test image
+        run: docker buildx prune --all --force
+
+      - name: Build and push exact-test image
+        id: build
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: product
+          file: product/docker/Dockerfile
+          target: test
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:product-g4-${{ env.PRODUCT_COMMIT }}
+            ${{ env.IMAGE_NAME }}:g4-harness-${{ github.sha }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-test-deps
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-test
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-g4-test,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_MAIN_CUDA_VERSION=13.2
+            VLLM_BUILD_COMMIT=${{ env.PRODUCT_COMMIT }}
+            VLLM_BUILD_PIPELINE=github-actions
+            VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:product-g4-${{ env.PRODUCT_COMMIT }}
+            torch_cuda_arch_list=12.0
+            max_jobs=4
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"${manifest}")"
+          if [[ -z "$runnable_digest" ]]; then
+            runnable_digest="$INDEX_DIGEST"
+          fi
+          [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify CPU-visible payload and exact test collection
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}@${RUNNABLE_DIGEST}"
+          docker run --rm --entrypoint python3 "$image" -c '
+          import importlib.metadata, json, torch
+          print(json.dumps({
+              "cuda": torch.version.cuda,
+              "datasets": importlib.metadata.version("datasets"),
+              "pytest": importlib.metadata.version("pytest"),
+              "torch": torch.__version__,
+              "transformers": importlib.metadata.version("transformers"),
+              "vllm": importlib.metadata.version("vllm"),
+          }, sort_keys=True))
+          ' > runtime-inventory.json
+          docker run --rm --entrypoint python3 "$image" -c \
+            'from vllm.model_executor.models.cohere2_vision import Cohere2VisionForConditionalGeneration; print(Cohere2VisionForConditionalGeneration.__name__)' \
+            > pytest-collection.txt
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg product_commit "$PRODUCT_COMMIT" \
+            --arg harness_commit "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg model_revision "$MODEL_REVISION" \
+            --arg dataset_revision "$DATASET_REVISION" \
+            --arg dockerfile_sha256 "$(sha256sum product/docker/Dockerfile | cut -d ' ' -f1)" \
+            --arg harness_sha256 "$(sha256sum validation/cohere2_vision/production_app.py | cut -d ' ' -f1)" \
+            --arg scorer_sha256 "$(sha256sum validation/cohere2_vision/production_ppl.py | cut -d ' ' -f1)" \
+            --arg production_stage_sha256 "$(sha256sum validation/cohere2_vision/production_stage.py | cut -d ' ' -f1)" \
+            --arg production_runtime_sha256 "$(sha256sum validation/cohere2_vision/production_runtime.py | cut -d ' ' -f1)" \
+            --arg gcp_worker_sha256 "$(sha256sum validation/cohere2_vision/gcp_worker.py | cut -d ' ' -f1)" \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile runtime runtime-inventory.json \
+            '{
+              schema_version: 1,
+              product_commit: $product_commit,
+              harness_commit: $harness_commit,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              cuda_architecture: "12.0",
+              model_revision: $model_revision,
+              dataset_revision: $dataset_revision,
+              dockerfile_sha256: $dockerfile_sha256,
+              harness_sha256: $harness_sha256,
+              scorer_sha256: $scorer_sha256,
+              production_stage_sha256: $production_stage_sha256,
+              production_runtime_sha256: $production_runtime_sha256,
+              gcp_worker_sha256: $gcp_worker_sha256,
+              workflow_url: $workflow_url,
+              runtime: $runtime[0]
+            }' > image-provenance.json
+          printf '### Cohere2 Vision image\n\n`%s@%s`\n' \
+            "$IMAGE_NAME" "$RUNNABLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cohere2-vision-image-${{ github.sha }}
+          path: |
+            image-provenance.json
+            runtime-inventory.json
+            pytest-collection.txt
+          if-no-files-found: error
+          retention-days: 30

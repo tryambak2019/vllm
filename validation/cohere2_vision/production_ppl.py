@@ -73,7 +73,7 @@ def make_vllm(normalized):
     return LLM(
         model=MODEL,
         revision=REVISION,
-        tensor_parallel_size=1,
+        tensor_parallel_size=int(os.environ.get("VLLM_TENSOR_PARALLEL_SIZE", "1")),
         max_model_len=int(os.environ["VLLM_MAX_MODEL_LEN"]),
         max_num_seqs=1,
         gpu_memory_utilization=0.9,
@@ -189,18 +189,28 @@ def score_hf(processor, config, samples):
         dtype=torch.float16,
         local_files_only=True,
         low_cpu_mem_usage=True,
-        device_map="cuda",
+        device_map=(
+            "auto"
+            if int(os.environ.get("VLLM_TENSOR_PARALLEL_SIZE", "1")) > 1
+            else "cuda"
+        ),
     ).eval()
+    if any(
+        str(device) in ("cpu", "disk")
+        for device in getattr(model, "hf_device_map", {}).values()
+    ):
+        raise RuntimeError("Transformers checkpoint was offloaded from GPUs")
     for index, (prompt, image) in enumerate(samples):
         if index < len(state):
             continue
         batch = processor(
             text=[prompt], images=[image], padding=True, return_tensors="pt"
-        ).to("cuda")
+        ).to(next(model.parameters()).device)
         ids = batch["input_ids"]
+        device = ids.device
         labels = ids.masked_fill(
             torch.isin(
-                ids, torch.tensor([processor.image_token_id, *IGNORE], device="cuda")
+                ids, torch.tensor([processor.image_token_id, *IGNORE], device=device)
             ),
             -100,
         )

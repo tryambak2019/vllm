@@ -4,6 +4,10 @@ This branch validates product commit `1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb`
 with `CohereLabs/command-a-vision-07-2025`. The existing L4 harness remains
 available for the tiny checkpoint.
 
+The shared scorer, staging checks, phase logs, resume state, and RCA summary
+also run on a four-GPU GCP Spot VM. See [GCP.md](GCP.md) for provisioning,
+security, cost, and the GCP commands.
+
 The GitHub Actions workflow builds and pushes the `base`, `build`, `test-deps`,
 and final `test` Docker targets. Each target has its own GHCR cache and stage
 tag. A later build imports completed stages. The final image artifact contains
