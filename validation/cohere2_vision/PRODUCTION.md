@@ -37,10 +37,11 @@ describe these hardware and visual token requirements.
 The first GPU run loads the full 112B checkpoint with normalization off, runs
 the first dataset image and user question, then scores that image's PPL smoke
 case using the already loaded model. It repeats both steps with normalization
-on. After both variants succeed, it checks that the two inference inputs match,
-loads the Transformers reference, and finishes the one-image PPL comparison.
-Each completed variant is saved, so a retry skips it. Full 60-image PPL remains
-separate. After explicit GPU approval, run:
+on. If a smoke score fails after its inference result was saved, the runner
+still attempts inference with the other setting. It checks that the two
+inference inputs match and loads the Transformers reference only when both
+smoke scores succeeded. Each completed variant is saved, so a retry skips it.
+Full 60-image PPL remains separate. After explicit GPU approval, run:
 
 ```bash
 VLLM_MODAL_GPU_APPROVED=1 \

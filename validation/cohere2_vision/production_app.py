@@ -269,7 +269,26 @@ def validate(mode: str) -> dict:
         phase_results.append({"phase": phase, **result})
         results.commit()
         if result["returncode"]:
+            if mode != "inference-smoke" or phase not in (
+                "combined-off",
+                "combined-on",
+            ):
+                break
+            if _classify(result) in ("storage_exhausted", "timeout"):
+                break
+            normalized = phase == "combined-on"
+            if not (run_dir / f"inference-{normalized}.json").exists():
+                break
+        if phase == "inference-summary" and any(
+            item["returncode"] for item in phase_results
+        ):
             break
+    failed = next((item for item in phase_results if item["returncode"]), None)
+    failures = [
+        {"phase": item["phase"], "classification": _classify(item)}
+        for item in phase_results
+        if item["returncode"]
+    ]
     run = {
         "identity": identity,
         "run_id": run_id,
@@ -280,11 +299,12 @@ def validate(mode: str) -> dict:
         "product_commit": PRODUCT,
         "revision": REVISION,
         "image": image_ref,
-        "returncode": phase_results[-1]["returncode"],
+        "returncode": failed["returncode"] if failed else 0,
         "elapsed_seconds": time.monotonic() - started,
         "phases": phase_results,
+        "failures": failures,
     }
-    classification = _classify(phase_results[-1]) if run["returncode"] else "passed"
+    classification = _classify(failed) if failed else "passed"
     run["classification"] = classification
     (run_dir / f"{mode}-summary.json").write_text(json.dumps(run, indent=2))
     results.commit()
