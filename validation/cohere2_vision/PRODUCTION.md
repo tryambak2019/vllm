@@ -11,11 +11,30 @@ the runnable AMD64 digest to use as `VLLM_IMAGE`.
 
 Create a Modal secret named `huggingface` containing `HF_TOKEN` with access to
 the gated checkpoint. The CPU staging function downloads the pinned model and
-dataset into a persistent private volume. Set `VLLM_IMAGE` to the digest from
-the workflow artifact, then run:
+dataset into a persistent private volume. Download the successful workflow's
+`cohere2-vision-image-<harness-commit>` artifact from the fork. Its
+`image-provenance.json` must match this branch's HEAD, both harness files, and
+the product commit before the staging function receives `HF_TOKEN`.
 
 ```bash
+export VLLM_PROVENANCE=/path/to/image-provenance.json
+export VLLM_IMAGE="$(jq -r .image "$VLLM_PROVENANCE")"
 validation/cohere2_vision/run-production.sh stage
+```
+
+The stage checks the pinned 60-row dataset and processor, expands every image
+prompt on CPU, and rejects any prompt over the configured 8192-token context.
+It records the maximum processed prompt length in the staging marker. The
+runtime checks B300 compute capability 10.3, at least 250 GiB of memory, and
+CUDA 13.1 or newer before model loading. The image is built for CUDA 13.2 and
+SM 10.3. The [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus),
+[Modal GPU guide](https://modal.com/docs/guide/gpu), and
+[Cohere model card](https://huggingface.co/CohereLabs/command-a-vision-07-2025)
+describe these hardware and visual token requirements.
+
+After explicit GPU approval, run:
+
+```bash
 VLLM_MODAL_GPU_APPROVED=1 validation/cohere2_vision/run-production.sh smoke
 VLLM_MODAL_GPU_APPROVED=1 validation/cohere2_vision/run-production.sh full
 validation/cohere2_vision/run-production.sh results /path/to/results
@@ -24,8 +43,18 @@ validation/cohere2_vision/run-production.sh results /path/to/results
 Both GPU modes use one B300 and the same scoring implementation. Smoke scores
 the first image. Full scores all 60. Each phase writes per-image results to a
 persistent Modal volume, allowing a later run to continue from completed
-images. The phases are vLLM with normalization on, vLLM with normalization off,
+images. A run ID hashes the image digest, product and input revisions, scoring
+code, and context setting, so a changed build cannot reuse stale scores. The
+phases are vLLM with normalization on, vLLM with normalization off,
 and the Transformers reference. A final phase checks both vLLM PPL values
 against the reference with the existing 1% tolerance.
 
 GPU allocation is gated by `VLLM_MODAL_GPU_APPROVED=1`. Staging requires no GPU.
+The GPU function has no Hugging Face secret and its network is blocked. Each
+phase writes a log capped at 20 MiB, a rolling tail, and resumable per-image
+scores to the private results volume. The function commits progress about once
+per minute and writes `<mode>-summary.json` with elapsed time, return code,
+timeout flag, GPU identity, and failure classification. A failure points to
+that summary for root cause analysis. Keep only one run active against this
+results volume: [Modal Volumes](https://modal.com/docs/guide/volumes) use
+last-write-wins semantics for concurrent writes.

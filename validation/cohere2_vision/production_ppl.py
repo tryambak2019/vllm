@@ -3,6 +3,7 @@
 """Score the same production image inputs with vLLM and Transformers."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from vllm import LLM, SamplingParams
 MODEL = "CohereLabs/command-a-vision-07-2025"
 REVISION = "e1016a8105950a626e7dd91b0a3030f7ae522411"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
-RESULTS = Path("/results")
+RESULTS = Path(os.environ.get("VLLM_RUN_DIR", "/results"))
 IGNORE = {255033, 255034, 255035}
 
 
@@ -24,6 +25,14 @@ def save(name, value):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2))
     temporary.replace(path)
+
+
+def load_state(name, samples):
+    path = RESULTS / name
+    state = json.loads(path.read_text()) if path.exists() else []
+    if any(row["index"] != index for index, row in enumerate(state)):
+        raise RuntimeError(f"invalid resume state: {name}")
+    return state
 
 
 def inputs(processor, limit):
@@ -55,16 +64,17 @@ def inputs(processor, limit):
 
 def score_vllm(processor, samples, normalized):
     name = f"vllm-{normalized}.json"
-    state = (
-        json.loads((RESULTS / name).read_text()) if (RESULTS / name).exists() else []
-    )
+    state = load_state(name, samples)
+    if len(state) >= len(samples):
+        return state
     model = LLM(
         model=MODEL,
         revision=REVISION,
         tensor_parallel_size=1,
-        max_model_len=4096,
+        max_model_len=int(os.environ["VLLM_MAX_MODEL_LEN"]),
         max_num_seqs=1,
         gpu_memory_utilization=0.9,
+        dtype="float16",
         mm_device_do_normalize=normalized,
     )
     params = SamplingParams(temperature=0, max_tokens=1, prompt_logprobs=0)
@@ -101,9 +111,9 @@ def score_vllm(processor, samples, normalized):
 
 def score_hf(processor, config, samples):
     name = "transformers.json"
-    state = (
-        json.loads((RESULTS / name).read_text()) if (RESULTS / name).exists() else []
-    )
+    state = load_state(name, samples)
+    if len(state) >= len(samples):
+        return state
     config.image_token_id = processor.image_token_id
     model = AutoModelForImageTextToText.from_pretrained(
         MODEL,

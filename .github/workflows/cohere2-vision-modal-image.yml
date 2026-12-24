@@ -71,7 +71,7 @@ jobs:
           cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            torch_cuda_arch_list=10.0
+            torch_cuda_arch_list=10.3
             max_jobs=4
           provenance: false
 
@@ -93,7 +93,7 @@ jobs:
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=10.0
+            torch_cuda_arch_list=10.3
             max_jobs=4
           provenance: false
 
@@ -116,7 +116,7 @@ jobs:
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=10.0
+            torch_cuda_arch_list=10.3
             max_jobs=4
           provenance: false
 
@@ -147,7 +147,7 @@ jobs:
             VLLM_BUILD_PIPELINE=github-actions
             VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:product-b300-${{ env.PRODUCT_COMMIT }}
-            torch_cuda_arch_list=10.0
+            torch_cuda_arch_list=10.3
             max_jobs=4
           provenance: mode=max
           sbom: true
@@ -212,6 +212,7 @@ jobs:
             --arg dataset_revision "$DATASET_REVISION" \
             --arg dockerfile_sha256 "$(sha256sum product/docker/Dockerfile | cut -d ' ' -f1)" \
             --arg harness_sha256 "$(sha256sum validation/cohere2_vision/production_app.py | cut -d ' ' -f1)" \
+            --arg scorer_sha256 "$(sha256sum validation/cohere2_vision/production_ppl.py | cut -d ' ' -f1)" \
             --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --slurpfile runtime runtime-inventory.json \
             '{
@@ -221,11 +222,12 @@ jobs:
               image: $image,
               image_index_digest: $index_digest,
               runnable_amd64_digest: $runnable_digest,
-              cuda_architecture: "10.0",
+              cuda_architecture: "10.3",
               model_revision: $model_revision,
               dataset_revision: $dataset_revision,
               dockerfile_sha256: $dockerfile_sha256,
               harness_sha256: $harness_sha256,
+              scorer_sha256: $scorer_sha256,
               workflow_url: $workflow_url,
               runtime: $runtime[0]
             }' > image-provenance.json
