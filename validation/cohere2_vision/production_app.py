@@ -79,6 +79,12 @@ def stage() -> dict:
         len(processor(text=[prompt], images=[image])["input_ids"][0])
         for prompt, image in inputs(processor, len(rows))
     ]
+    inference_prompt, inference_image = next(inputs(processor, 1, include_answer=False))
+    lengths.append(
+        len(
+            processor(text=[inference_prompt], images=[inference_image])["input_ids"][0]
+        )
+    )
     if max(lengths) + 1 > MAX_MODEL_LEN:
         raise RuntimeError(f"processed prompt exceeds {MAX_MODEL_LEN} tokens")
     marker = {
@@ -179,8 +185,13 @@ def _classify(phase: dict) -> str:
     max_containers=1,
 )
 def validate(mode: str) -> dict:
-    if mode not in ("smoke", "full"):
-        raise ValueError("mode must be smoke or full")
+    phases = {
+        "inference": ("inference-off", "inference-on", "inference-summary"),
+        "ppl-smoke": ("vllm-on", "vllm-off", "transformers", "summary"),
+        "ppl-full": ("vllm-on", "vllm-off", "transformers", "summary"),
+    }
+    if mode not in phases:
+        raise ValueError("mode must be inference, ppl-smoke, or ppl-full")
     marker = json.loads((CACHE / "production-stage.json").read_text())
     if any(
         marker.get(key) != value
@@ -245,7 +256,7 @@ def validate(mode: str) -> dict:
     )
     started = time.monotonic()
     phase_results = []
-    for phase in ("vllm-on", "vllm-off", "transformers", "summary"):
+    for phase in phases[mode]:
         command = ["/usr/bin/python3", "/validation/production_ppl.py", mode, phase]
         result = _run_phase(command, run_dir / f"{mode}-{phase}.log", environment)
         phase_results.append({"phase": phase, **result})
@@ -278,9 +289,11 @@ def validate(mode: str) -> dict:
 
 
 @app.local_entrypoint()
-def main(mode: str = "smoke") -> None:
+def main(mode: str = "inference") -> None:
     if os.environ.get("VLLM_MODAL_GPU_APPROVED") != "1":
         raise RuntimeError("GPU allocation requires VLLM_MODAL_GPU_APPROVED=1")
+    if mode.startswith("ppl-") and os.environ.get("VLLM_PPL_REVIEWER_REQUESTED") != "1":
+        raise RuntimeError("PPL requires VLLM_PPL_REVIEWER_REQUESTED=1")
     print(json.dumps(validate.remote(mode), indent=2))
 
 

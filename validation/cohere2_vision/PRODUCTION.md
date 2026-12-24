@@ -13,8 +13,10 @@ Create a Modal secret named `huggingface` containing `HF_TOKEN` with access to
 the gated checkpoint. The CPU staging function downloads the pinned model and
 dataset into a persistent private volume. Download the successful workflow's
 `cohere2-vision-image-<harness-commit>` artifact from the fork. Its
-`image-provenance.json` must match this branch's HEAD, both harness files, and
-the product commit before the staging function receives `HF_TOKEN`.
+`image-provenance.json` must identify the pinned product commit and the exact
+fork image digest before the staging function receives `HF_TOKEN`. The Modal
+app and scorer are mounted from this checkout, so a harness-only change can use
+the already built product image without rebuilding it.
 
 ```bash
 export VLLM_PROVENANCE=/path/to/image-provenance.json
@@ -32,20 +34,31 @@ SM 10.3. The [NVIDIA GPU table](https://developer.nvidia.com/cuda/gpus),
 [Cohere model card](https://huggingface.co/CohereLabs/command-a-vision-07-2025)
 describe these hardware and visual token requirements.
 
-After explicit GPU approval, run:
+The first GPU stage loads the full 112B checkpoint twice and runs the same
+first dataset image and user question with normalization off, then on. It
+generates up to 32 tokens per variant and records both input hashes, generated
+tokens, text, load time, and elapsed time. It does not calculate PPL or load a
+Transformers reference model. After explicit GPU approval, run:
 
 ```bash
-VLLM_MODAL_GPU_APPROVED=1 validation/cohere2_vision/run-production.sh smoke
-VLLM_MODAL_GPU_APPROVED=1 validation/cohere2_vision/run-production.sh full
+VLLM_MODAL_GPU_APPROVED=1 validation/cohere2_vision/run-production.sh inference
 validation/cohere2_vision/run-production.sh results /path/to/results
 ```
 
-Both GPU modes use one B300 and the same scoring implementation. Smoke scores
-the first image. Full scores all 60. Each phase writes per-image results to a
-persistent Modal volume, allowing a later run to continue from completed
-images. A run ID hashes the image digest, product and input revisions, scoring
-code, and context setting, so a changed build cannot reuse stale scores. The
-phases are vLLM with normalization on, vLLM with normalization off,
+Only after a reviewer requests PPL, run either of these separately:
+
+```bash
+VLLM_MODAL_GPU_APPROVED=1 VLLM_PPL_REVIEWER_REQUESTED=1 \
+  validation/cohere2_vision/run-production.sh ppl-smoke
+VLLM_MODAL_GPU_APPROVED=1 VLLM_PPL_REVIEWER_REQUESTED=1 \
+  validation/cohere2_vision/run-production.sh ppl-full
+```
+
+PPL smoke scores the first image; PPL full scores all 60. Each phase writes
+per-image results to a persistent Modal volume. A later run can continue from
+completed images. A run ID hashes the image digest, product and input
+revisions, scoring code, and context setting, so a changed build cannot reuse
+stale scores. The phases are vLLM with normalization on and off,
 and the Transformers reference. A final phase checks both vLLM PPL values
 against the reference with the existing 1% tolerance.
 

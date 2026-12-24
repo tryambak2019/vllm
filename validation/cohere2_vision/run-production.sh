@@ -26,12 +26,9 @@ case ${1:-} in
     jq -e \
       --arg image "$VLLM_IMAGE" \
       --arg product '1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb' \
-      --arg harness "$(git -C "$worktree" rev-parse HEAD)" \
-      --arg app "$(shasum -a 256 "$script_dir/production_app.py" | cut -d ' ' -f1)" \
-      --arg scorer "$(shasum -a 256 "$script_dir/production_ppl.py" | cut -d ' ' -f1)" \
       '.image == $image and .product_commit == $product and
-       .harness_commit == $harness and .harness_sha256 == $app and
-       .scorer_sha256 == $scorer and .cuda_architecture == "10.3"' \
+       .cuda_architecture == "10.3" and
+       (.workflow_url | startswith("https://github.com/tryambak2019/vllm/actions/runs/"))' \
       "$VLLM_PROVENANCE" > /dev/null || {
       echo 'Image provenance does not match this validation checkout' >&2
       exit 1
@@ -39,7 +36,7 @@ case ${1:-} in
     cd "$worktree"
     uvx --from modal==1.7.1 modal run "$script_dir/production_app.py::stage_model"
     ;;
-  smoke|full)
+  inference|ppl-smoke|ppl-full)
     [[ ${VLLM_IMAGE:-} =~ ^ghcr\.io/tryambak2019/vllm-cohere2-vision@sha256:[0-9a-f]{64}$ ]] || {
       echo 'Set VLLM_IMAGE to the runnable digest in the build artifact' >&2
       exit 1
@@ -48,11 +45,15 @@ case ${1:-} in
       echo 'GPU allocation requires VLLM_MODAL_GPU_APPROVED=1' >&2
       exit 1
     }
+    if [[ $1 == ppl-* && ${VLLM_PPL_REVIEWER_REQUESTED:-} != 1 ]]; then
+      echo 'PPL requires VLLM_PPL_REVIEWER_REQUESTED=1 after reviewer request' >&2
+      exit 1
+    fi
     cd "$worktree"
     uvx --from modal==1.7.1 modal run "$script_dir/production_app.py::main" --mode "$1"
     ;;
   *)
-    echo 'Usage: run-production.sh {stage|smoke|full|results [directory]}' >&2
+    echo 'Usage: run-production.sh {stage|inference|ppl-smoke|ppl-full|results [directory]}' >&2
     exit 1
     ;;
 esac
