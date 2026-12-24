@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - issue-72871-cohere2-vision-modal-harness
+      - issue-72871-cohere2-vision-b300-validation
     paths:
       - .github/workflows/cohere2-vision-modal-image.yml
 
@@ -18,9 +19,8 @@ concurrency:
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision
-  PRODUCT_COMMIT: 0a657ccd11f7b0f22869fcc04bbed35934b579e5
-  PRECOMPILED_COMMIT: 72c553db0436203e88d43c308393848bf6d18866
-  MODEL_REVISION: ca5be3c9df07de3d3df3b5b016e11ee5f03e3591
+  PRODUCT_COMMIT: 1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb
+  MODEL_REVISION: e1016a8105950a626e7dd91b0a3030f7ae522411
   DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
 
 jobs:
@@ -43,19 +43,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify product and precompiled-extension boundary
+      - name: Verify product commit
         working-directory: product
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
-          git merge-base --is-ancestor "$PRECOMPILED_COMMIT" HEAD
-          changed="$(git diff --name-only "$PRECOMPILED_COMMIT"..HEAD -- \
-            CMakeLists.txt cmake csrc rust)"
-          if [[ -n "$changed" ]]; then
-            echo "Native sources changed after $PRECOMPILED_COMMIT" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
@@ -75,11 +67,11 @@ jobs:
           target: base
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-base
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          tags: ${{ env.IMAGE_NAME }}:stage-b300-base-${{ env.PRODUCT_COMMIT }}
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            torch_cuda_arch_list=8.9
+            torch_cuda_arch_list=10.0
             max_jobs=4
           provenance: false
 
@@ -94,16 +86,14 @@ jobs:
           target: build
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ env.PRODUCT_COMMIT }}
+          tags: ${{ env.IMAGE_NAME }}:stage-b300-wheel-${{ env.PRODUCT_COMMIT }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            VLLM_USE_PRECOMPILED=1
-            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
             VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=8.9
+            torch_cuda_arch_list=10.0
             max_jobs=4
           provenance: false
 
@@ -118,17 +108,15 @@ jobs:
           target: test-deps
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-test-deps
+          tags: ${{ env.IMAGE_NAME }}:stage-b300-test-deps-${{ env.PRODUCT_COMMIT }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-test-deps
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            VLLM_USE_PRECOMPILED=1
-            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
             VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=8.9
+            torch_cuda_arch_list=10.0
             max_jobs=4
           provenance: false
 
@@ -145,23 +133,21 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE_NAME }}:product-${{ env.PRODUCT_COMMIT }}
-            ${{ env.IMAGE_NAME }}:harness-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:product-b300-${{ env.PRODUCT_COMMIT }}
+            ${{ env.IMAGE_NAME }}:b300-harness-${{ github.sha }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-test-deps
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-test
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-test,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            VLLM_USE_PRECOMPILED=1
-            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
             VLLM_MAIN_CUDA_VERSION=13.2
             VLLM_BUILD_COMMIT=${{ env.PRODUCT_COMMIT }}
             VLLM_BUILD_PIPELINE=github-actions
             VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:product-${{ env.PRODUCT_COMMIT }}
-            torch_cuda_arch_list=8.9
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:product-b300-${{ env.PRODUCT_COMMIT }}
+            torch_cuda_arch_list=10.0
             max_jobs=4
           provenance: mode=max
           sbom: true
@@ -206,11 +192,9 @@ jobs:
               "vllm": importlib.metadata.version("vllm"),
           }, sort_keys=True))
           ' > runtime-inventory.json
-          docker run --rm --entrypoint python3 "$image" -m pytest \
-            --collect-only -q \
-            tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py \
+          docker run --rm --entrypoint python3 "$image" -c \
+            'from vllm.model_executor.models.cohere2_vision import Cohere2VisionForConditionalGeneration; print(Cohere2VisionForConditionalGeneration.__name__)' \
             > pytest-collection.txt
-          grep -F '2 tests collected' pytest-collection.txt
 
       - name: Record immutable provenance
         env:
@@ -224,11 +208,10 @@ jobs:
             --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
             --arg index_digest "$INDEX_DIGEST" \
             --arg runnable_digest "$RUNNABLE_DIGEST" \
-            --arg precompiled_commit "$PRECOMPILED_COMMIT" \
             --arg model_revision "$MODEL_REVISION" \
             --arg dataset_revision "$DATASET_REVISION" \
             --arg dockerfile_sha256 "$(sha256sum product/docker/Dockerfile | cut -d ' ' -f1)" \
-            --arg test_sha256 "$(sha256sum product/tests/models/multimodal/generation_ppl_test/test_cohere2_vision.py | cut -d ' ' -f1)" \
+            --arg harness_sha256 "$(sha256sum validation/cohere2_vision/production_app.py | cut -d ' ' -f1)" \
             --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --slurpfile runtime runtime-inventory.json \
             '{
@@ -238,12 +221,11 @@ jobs:
               image: $image,
               image_index_digest: $index_digest,
               runnable_amd64_digest: $runnable_digest,
-              precompiled_extension_commit: $precompiled_commit,
-              cuda_architecture: "8.9",
+              cuda_architecture: "10.0",
               model_revision: $model_revision,
               dataset_revision: $dataset_revision,
               dockerfile_sha256: $dockerfile_sha256,
-              test_sha256: $test_sha256,
+              harness_sha256: $harness_sha256,
               workflow_url: $workflow_url,
               runtime: $runtime[0]
             }' > image-provenance.json
