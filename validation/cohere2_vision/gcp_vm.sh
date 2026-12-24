@@ -59,17 +59,25 @@ case $action in
       sudo sync
     }
     trap finish_attempt EXIT
-    command -v nvidia-smi >/dev/null
-    command -v docker >/dev/null
-    if ! sudo docker info --format '{{json .Runtimes}}' | grep -q nvidia; then
-      command -v nvidia-ctk >/dev/null || {
-        echo 'NVIDIA Container Toolkit unavailable' >&2
+    {
+      command -v nvidia-smi >/dev/null || {
+        echo 'NVIDIA driver unavailable' >&2
         exit 1
       }
-      sudo nvidia-ctk runtime configure --runtime=docker
-      sudo systemctl restart docker
-    fi
-    sudo docker pull "$image"
+      command -v docker >/dev/null || {
+        echo 'Docker unavailable' >&2
+        exit 1
+      }
+      if ! sudo docker info --format '{{json .Runtimes}}' | grep -q nvidia; then
+        command -v nvidia-ctk >/dev/null || {
+          echo 'NVIDIA Container Toolkit unavailable' >&2
+          exit 1
+        }
+        sudo nvidia-ctk runtime configure --runtime=docker
+        sudo systemctl restart docker
+      fi
+      sudo docker pull "$image"
+    } 2>&1 | sudo tee "$attempt_dir/$attempt-preflight.log"
     nvidia-smi --query-gpu=name,memory.total,driver_version \
       --format=csv,noheader | sudo tee "$attempt_dir/$attempt-gpus.txt" >/dev/null
     set +e

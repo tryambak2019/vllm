@@ -94,8 +94,9 @@ zone requires a snapshot or copy.
 The same runner caps each phase log at 20 MiB, keeps an 80-line tail, commits
 resumable per-image JSON, and writes `<mode>-summary.json` with GPU identities,
 elapsed time, return code, and failure classification. GCP also writes
-`gcp-attempts/<timestamp>.txt`, GPU inventory, and a console log on the data
-disk. A start record without an end record indicates abrupt VM termination;
+`gcp-attempts/<timestamp>.txt`, GPU inventory, preflight output, and a console
+log on the data disk. A start record without an end record indicates abrupt VM
+termination;
 inspect Compute Engine operation and Spot preemption logs to distinguish
 preemption from host or operator termination. Stage output is in
 `gcp-stage.log`. The `results` command uses a temporary CPU VM to retrieve
