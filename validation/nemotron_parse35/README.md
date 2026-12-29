@@ -118,3 +118,99 @@ absence, checkpoint loading, staged-input integrity, flag plumbing,
 prompt-logprob contract, numerical/output mismatch, and generic execution
 failure. Raw private logs, GPU UUIDs, billing details, and local filesystem
 paths should not be pasted into an upstream PR.
+
+## GCP Spot runner
+
+`run-gcp.sh` runs the pinned PPL workers in the locked runtime image on one
+Compute Engine Spot GPU. `--region`, `--zone`, and `--gpu-type` remain options.
+The default is `g4-standard-48` (one 96 GB RTX PRO 6000) in `us-central1-b`.
+The alternative `a100-80gb` uses `a2-ultragpu-1g`. G4 needs a
+`hyperdisk-balanced` boot disk; A2 Ultra uses `pd-balanced` and needs Local SSD
+discard enabled with a 45-minute stop limit. Both runs check for one CUDA
+device and at least 44 GiB of device memory.
+The A100 default zone in `us-central1` is `us-central1-c`.
+
+The Modal `runtime-image.json` records CUDA architecture 8.9 and is rejected
+for GCP. The GCP runner requires a separate `gcp-runtime-image.json` with
+`image` (immutable `@sha256` reference), `source_commit` (full 40-character
+commit), and `cuda_architecture` (`12.0` for G4 or `8.0` for A100). The
+workflow's `cuda_architecture` dispatch input builds an architecture-specific
+digest and records these fields in `image-provenance.json`. Copy the verified
+fields into the GCP lock after reviewing the build. The source commit must be
+an ancestor of this harness branch and include the PR fix being validated.
+The precompiled extension payload and device compatibility still require a
+live GPU smoke check; a successful CPU image build alone cannot prove them.
+
+The default `--network-mode public` gives the VM an ephemeral external IPv4
+address so it can download signed packages, the public GHCR image, and pinned
+Hugging Face inputs without Cloud NAT. The address is released when a Spot VM
+stops or is deleted. `--network-mode private` instead uses no external IP and
+requires Cloud NAT on the chosen subnet. Neither mode attaches a service
+account. SSH and SCP force IAP tunneling.
+
+For public mode, create two firewall rules on the VM's VPC before preflight:
+
+```bash
+gcloud compute firewall-rules create parse35-allow-iap-ssh \
+  --project=PROJECT_ID --network=default --direction=INGRESS \
+  --priority=900 --action=allow --rules=tcp:22 \
+  --source-ranges=35.235.240.0/20 --target-tags=parse35-iap-only
+gcloud compute firewall-rules create parse35-deny-other-ingress \
+  --project=PROJECT_ID --network=default --direction=INGRESS \
+  --priority=1000 --action=deny --rules=all \
+  --source-ranges=0.0.0.0/0 --target-tags=parse35-iap-only
+```
+
+The allow rule outranks the deny rule, which outranks the default network's
+broad SSH and RDP rules. The preflight validates both rules and their VPC.
+Audit any higher-priority project firewall policy before creating a VM. Keep
+the rules for future validation VMs, or remove them after the VM is deleted.
+
+The Deep Learning VM image family is resolved to an exact image name. The
+guest installs Docker from Ubuntu and NVIDIA Container Toolkit 1.20.3-1 from
+NVIDIA's signed repository. Staging is networked. PPL workers run with Docker
+networking disabled and Hugging Face offline flags. The boot disk is 200 GB.
+
+```bash
+bash validation/nemotron_parse35/run-gcp.sh plan --project PROJECT_ID
+# Commit a reviewed gcp-runtime-image.json from the matching workflow artifact.
+bash validation/nemotron_parse35/run-gcp.sh preflight --project PROJECT_ID
+# Only after fresh approval for billed GPU allocation:
+VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh create \
+  --project PROJECT_ID --region us-central1 --gpu-type rtx-pro-6000
+VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh stage \
+  --project PROJECT_ID
+VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh run \
+  --project PROJECT_ID --suite reference-ppl
+bash validation/nemotron_parse35/run-gcp.sh fetch --project PROJECT_ID
+bash validation/nemotron_parse35/run-gcp.sh delete --project PROJECT_ID
+```
+
+Use the same region, zone, GPU type, and VM name for every command. `plan` and
+`preflight` allocate no GPU. Preflight checks machine type, image, subnet,
+global GPU quota, and the public firewall pair or private regional NAT. Confirm
+the separate Spot quota, NAT subnet coverage for private mode, and IAP IAM in
+the project before creation. The launcher rejects a runtime image whose
+source predates changes under `vllm/` or the committed generation test. The
+existing Modal image lock does **not** contain the later local `content_hw` fix
+in the upstream PR worktree. Rebuild and review the immutable GCP image and lock
+before treating a GCP run as validation of that fix. This runner covers PPL
+and reference PPL; Modal remains the generation parity runner.
+
+Each run writes `config.json`, worker JSON, bounded private logs,
+`comparison.json`, `summary.json`, a file digest manifest, and `rca.json` on
+failure. The `serial` mode retrieves boot output for infrastructure RCA; keep
+worker logs and serial output private. Spot preemption stops the VM. Its boot
+disk retains results but keeps accruing charges until the VM is deleted. Use
+`start` with renewed GPU approval if the VM stops before results are fetched.
+Results default outside the Git worktree.
+
+Configuration sources: [Google GPU machine types](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines),
+[GPU zones](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones),
+[Spot VM creation](https://docs.cloud.google.com/compute/docs/instances/create-use-spot),
+[VM run-time limits](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime),
+[Deep Learning VM images](https://docs.cloud.google.com/deep-learning-vm/docs/images),
+[NVIDIA Container Toolkit installation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+[Spot pricing](https://cloud.google.com/spot-vms/pricing),
+[IAP SSH firewall setup](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding),
+and [external IP pricing](https://cloud.google.com/vpc/network-pricing).

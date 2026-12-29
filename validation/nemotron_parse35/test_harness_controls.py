@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ast
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+
+import gcp_guest
 
 HARNESS_DIR = Path(__file__).resolve().parent
 MODAL_APP = HARNESS_DIR / "modal_app.py"
@@ -38,6 +42,41 @@ public_execution = CONTROLS["_public_execution"]
 
 
 class HarnessControlsTest(unittest.TestCase):
+    def test_gcp_ppl_comparison_requires_matching_scored_tokens(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            for name, ppl in (
+                ("reference", 501.1178),
+                ("off", 500.9069),
+                ("on", 500.9069),
+            ):
+                result = {
+                    "status": "pass",
+                    "ppl": ppl,
+                    "cases_sha256": "same-cases",
+                    "n_samples": 60,
+                    "n_tokens": 9444,
+                    "details": {"generated_token_ids": [[42]]},
+                }
+                (run_dir / f"{name}.json").write_text(json.dumps(result))
+            names = ["reference", "off", "on"]
+            self.assertEqual(gcp_guest.compare(run_dir, names)["status"], "pass")
+
+            changed = json.loads((run_dir / "on.json").read_text())
+            changed["n_tokens"] = 9443
+            (run_dir / "on.json").write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, "different cases or tokens"):
+                gcp_guest.compare(run_dir, names)
+
+    def test_gcp_rca_classifies_error_without_exposing_log_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            (run_dir / "off.log").write_text("CUDA out of memory TOKEN=private")
+            self.assertEqual(
+                gcp_guest.classify(RuntimeError("worker failed"), run_dir, "off"),
+                "gpu_oom",
+            )
+
     def test_run_seed_does_not_claim_an_outcome(self):
         tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))
         function = next(

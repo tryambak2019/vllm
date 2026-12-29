@@ -8,6 +8,15 @@ on:
         required: false
         default: false
         type: boolean
+      cuda_architecture:
+        description: CUDA compute capability for the runtime image
+        required: false
+        default: '8.9'
+        type: choice
+        options:
+          - '8.0'
+          - '8.9'
+          - '12.0'
   push:
     branches:
       - issue-72871-nemotron-parse35-device-normalize
@@ -38,6 +47,7 @@ env:
   PRECOMPILED_COMMIT: d36f9fc62ef7fc47eefaa2c99295327005f4326d
   MODEL_REVISION: c06ae3d0360b0c7ad02dd2c8ca678eb8d379f423
   DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
+  CUDA_ARCHITECTURE: ${{ inputs.cuda_architecture || '8.9' }}
 
 jobs:
   changes:
@@ -187,11 +197,11 @@ jobs:
           target: base
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-base
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          tags: ${{ env.IMAGE_NAME }}:stage-base-${{ env.CUDA_ARCHITECTURE }}
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base-${{ env.CUDA_ARCHITECTURE }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-base-${{ env.CUDA_ARCHITECTURE }},mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            torch_cuda_arch_list=8.9
+            torch_cuda_arch_list=${{ env.CUDA_ARCHITECTURE }}
             max_jobs=4
           provenance: false
 
@@ -206,16 +216,16 @@ jobs:
           target: build
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ github.sha }}
+          tags: ${{ env.IMAGE_NAME }}:stage-wheel-${{ github.sha }}-${{ env.CUDA_ARCHITECTURE }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base-${{ env.CUDA_ARCHITECTURE }}
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel-${{ env.CUDA_ARCHITECTURE }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel-${{ env.CUDA_ARCHITECTURE }},mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             VLLM_USE_PRECOMPILED=1
             VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
             VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=8.9
+            torch_cuda_arch_list=${{ env.CUDA_ARCHITECTURE }}
             max_jobs=4
           provenance: false
 
@@ -230,17 +240,17 @@ jobs:
           target: test-deps
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-test-deps
+          tags: ${{ env.IMAGE_NAME }}:stage-test-deps-${{ env.CUDA_ARCHITECTURE }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base-${{ env.CUDA_ARCHITECTURE }}
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel-${{ env.CUDA_ARCHITECTURE }}
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps-${{ env.CUDA_ARCHITECTURE }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps-${{ env.CUDA_ARCHITECTURE }},mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             VLLM_USE_PRECOMPILED=1
             VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
             VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=8.9
+            torch_cuda_arch_list=${{ env.CUDA_ARCHITECTURE }}
             max_jobs=4
           provenance: false
 
@@ -257,13 +267,13 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}-${{ env.CUDA_ARCHITECTURE }}
           cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-base-${{ env.CUDA_ARCHITECTURE }}
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-wheel-${{ env.CUDA_ARCHITECTURE }}
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-deps-${{ env.CUDA_ARCHITECTURE }}
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-${{ env.CUDA_ARCHITECTURE }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-test-${{ env.CUDA_ARCHITECTURE }},mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             VLLM_USE_PRECOMPILED=1
             VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
@@ -271,8 +281,8 @@ jobs:
             VLLM_BUILD_COMMIT=${{ github.sha }}
             VLLM_BUILD_PIPELINE=github-actions
             VLLM_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
-            torch_cuda_arch_list=8.9
+            VLLM_IMAGE_TAG=${{ env.IMAGE_NAME }}:sha-${{ github.sha }}-${{ env.CUDA_ARCHITECTURE }}
+            torch_cuda_arch_list=${{ env.CUDA_ARCHITECTURE }}
             max_jobs=4
           provenance: mode=max
           sbom: true
@@ -341,6 +351,7 @@ jobs:
             --arg index_digest "$INDEX_DIGEST" \
             --arg runnable_digest "$RUNNABLE_DIGEST" \
             --arg precompiled_commit "$PRECOMPILED_COMMIT" \
+            --arg cuda_architecture "$CUDA_ARCHITECTURE" \
             --arg model_revision "$MODEL_REVISION" \
             --arg dataset_revision "$DATASET_REVISION" \
             --arg harness_sha256 "$harness_sha256" \
@@ -353,7 +364,7 @@ jobs:
               image_index_digest: $index_digest,
               runnable_amd64_digest: $runnable_digest,
               precompiled_extension_commit: $precompiled_commit,
-              cuda_architecture: "8.9",
+              cuda_architecture: $cuda_architecture,
               model_revision: $model_revision,
               dataset_revision: $dataset_revision,
               harness_sha256: $harness_sha256,
