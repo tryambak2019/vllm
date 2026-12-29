@@ -150,7 +150,7 @@ disk_users=$("${compute[@]}" disks describe "$GCP_VALIDATION_DISK" \
 if [[ -z $disk_users ]]; then
   [[ $action == stage ]] || { echo 'Stage the checkpoint first' >&2; exit 1; }
   "${compute[@]}" disks create "$GCP_VALIDATION_DISK" \
-    --zone="$GCP_ZONE" --type=hyperdisk-balanced --size=500GB
+    --zone="$GCP_ZONE" --type=hyperdisk-balanced --size=350GB
 else
   jq -e '((.users // []) | length) == 0' <<<"$disk_users" >/dev/null || {
     echo 'Validation disk is attached to another VM' >&2
@@ -180,6 +180,16 @@ fi
 
 ssh=("${compute[@]}" ssh "$vm" --zone="$GCP_ZONE")
 scp=("${compute[@]}" scp --zone="$GCP_ZONE")
+for attempt in {1..20}; do
+  if "${ssh[@]}" --command=true >/dev/null 2>&1; then
+    break
+  fi
+  if (( attempt == 20 )); then
+    echo "SSH did not become ready for $vm" >&2
+    exit 1
+  fi
+  sleep 15
+done
 "${scp[@]}" --recurse "$script_dir" "$vm:~/"
 if [[ $action == stage ]]; then
   "${ssh[@]}" --command="bash ~/cohere2_vision/gcp_vm.sh stage '$image' '$GCP_PROJECT_ID' '$GCP_HF_SECRET'"

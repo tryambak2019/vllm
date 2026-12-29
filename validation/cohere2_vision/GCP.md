@@ -57,7 +57,7 @@ export VLLM_IMAGE="$(jq -r .image "$VLLM_PROVENANCE")"
 validation/cohere2_vision/run-gcp-production.sh stage
 ```
 
-`stage` creates one 500 GB Hyperdisk Balanced volume and a temporary N4 CPU
+`stage` creates one 350 GB Hyperdisk Balanced volume and a temporary N4 CPU
 VM with an ephemeral public IP. It downloads the gated checkpoint and pinned dataset, checks the same
 60 prompts and 8192-token limit as Modal, writes a staging marker, and deletes
 the CPU VM. The token comes from Secret Manager to a temporary RAM file and
@@ -114,8 +114,8 @@ preemption from host or operator termination. Stage output is in
 these files after the GPU VM has been deleted.
 
 As of December 2026, Google lists `g4-standard-192` at **$9/hour Spot** in
-Iowa; Spot prices change. A 500 GB standalone Hyperdisk Balanced volume costs
-about **$40/month for capacity**, plus provisioned throughput and IOPS above
+Iowa; Spot prices change. A 350 GB standalone Hyperdisk Balanced volume costs
+about **$28/month for capacity**, plus provisioned throughput and IOPS above
 the included baseline. Temporary CPU and boot disk time, public IPs, and data
 transfer add to the bill; VPC firewall rules are free. See [G4 pricing](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
 [IP pricing](https://cloud.google.com/vpc/network-pricing),

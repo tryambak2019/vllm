@@ -40,15 +40,25 @@ case " $* " in
   *' compute instances delete '*)
     [[ ${FAKE_FAIL_DELETE:-0} != 1 ]] || exit 1
     rm -f "$FAKE_VM_FILE" ;;
-  *' compute ssh '*) [[ ${FAKE_FAIL_SSH:-0} != 1 ]] ;;
+  *' compute ssh '*)
+    if [[ $* == *--command=true* ]]; then
+      count=0
+      [[ ! -f $FAKE_SSH_PROBE_FILE ]] || count=$(< "$FAKE_SSH_PROBE_FILE")
+      printf '%s\n' "$((count + 1))" > "$FAKE_SSH_PROBE_FILE"
+      (( count >= ${FAKE_READY_FAILS:-0} )) || exit 1
+    fi
+    [[ ${FAKE_FAIL_SSH:-0} != 1 ]] ;;
   *' compute scp '*) ;;
   *) echo "Unexpected gcloud command: $*" >&2; exit 1 ;;
 esac
 EOF
 chmod +x "$scratch/gcloud"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$scratch/sleep"
+chmod +x "$scratch/sleep"
 export PATH="$scratch:$PATH"
 export FAKE_GCLOUD_LOG="$scratch/gcloud.log" FAKE_VM_FILE="$scratch/vm"
 export FAKE_DISK_FILE="$scratch/disk"
+export FAKE_SSH_PROBE_FILE="$scratch/ssh-probes"
 export GCP_PROJECT_ID=gcplab20250706 GCP_ZONE=us-central1-b
 export GCP_SSH_CIDR=203.0.113.5/32 GCP_VALIDATION_DISK=cohere-test
 export VLLM_PROVENANCE="$scratch/provenance.json" VLLM_IMAGE="$image"
@@ -71,10 +81,17 @@ awk '
 [[ $(< "$FAKE_GCLOUD_LOG") == *--max-run-duration=21600s* ]]
 
 : > "$FAKE_GCLOUD_LOG"
+rm -f "$FAKE_SSH_PROBE_FILE"
+FAKE_READY_FAILS=2 "$script_dir/run-gcp-production.sh" results "$scratch/results"
+[[ $(< "$FAKE_SSH_PROBE_FILE") == 3 ]]
+[[ ! -f $FAKE_VM_FILE ]]
+
+: > "$FAKE_GCLOUD_LOG"
 FAKE_DISK_MISSING=1 GCP_STAGE_SERVICE_ACCOUNT=cohere@test.iam.gserviceaccount.com \
   GCP_HF_SECRET=test-secret "$script_dir/run-gcp-production.sh" stage
 [[ $(< "$FAKE_GCLOUD_LOG") == *--service-account=cohere@test.iam.gserviceaccount.com* ]]
 [[ -f $FAKE_DISK_FILE ]]
+[[ $(< "$FAKE_GCLOUD_LOG") == *--size=350GB* ]]
 awk '
   /firewall-rules create .*ssh/ {allow=NR}
   /disks create/ {disk=NR}
@@ -110,6 +127,7 @@ if FAKE_FAIL_SSH=1 "$script_dir/run-gcp-production.sh" results \
 fi
 [[ ! -f $FAKE_VM_FILE ]]
 [[ $(< "$FAKE_GCLOUD_LOG") == *'firewall-rules delete'* ]]
+[[ $(< "$scratch/failure.log") == *'SSH did not become ready'* ]]
 
 : > "$FAKE_GCLOUD_LOG"
 if FAKE_FAIL_DELETE=1 "$script_dir/run-gcp-production.sh" results \
