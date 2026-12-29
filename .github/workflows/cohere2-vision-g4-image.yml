@@ -6,6 +6,13 @@ on:
       - issue-72871-cohere2-vision-b300-validation
     paths:
       - .github/workflows/cohere2-vision-g4-image.yml
+      - validation/cohere2_vision/production_ppl.py
+      - validation/cohere2_vision/production_runtime.py
+      - validation/cohere2_vision/production_stage.py
+      - validation/cohere2_vision/gcp_worker.py
+      - validation/cohere2_vision/gcp_vm.sh
+      - validation/cohere2_vision/run-gcp-production.sh
+      - validation/cohere2_vision/test_production_harness.py
   workflow_dispatch:
 
 permissions:
@@ -174,7 +181,7 @@ jobs:
           [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
 
-      - name: Verify CPU-visible payload and exact test collection
+      - name: Verify CPU-visible payload and harness imports
         env:
           RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
         run: |
@@ -193,7 +200,18 @@ jobs:
           ' > runtime-inventory.json
           docker run --rm --entrypoint python3 "$image" -c \
             'from vllm.model_executor.models.cohere2_vision import Cohere2VisionForConditionalGeneration; print(Cohere2VisionForConditionalGeneration.__name__)' \
-            > pytest-collection.txt
+            > harness-check.txt
+          docker run --rm \
+            --mount "type=bind,src=$PWD/validation/cohere2_vision,dst=/validation,readonly" \
+            --entrypoint python3 "$image" -c \
+            'import sys; sys.path.insert(0, "/validation"); import gcp_worker, production_ppl' \
+            >> harness-check.txt
+          docker run --rm \
+            --mount "type=bind,src=$PWD/validation/cohere2_vision,dst=/validation,readonly" \
+            --entrypoint python3 "$image" -m unittest discover \
+            -s /validation -p test_production_harness.py -v \
+            >> harness-check.txt 2>&1
+          cat harness-check.txt
 
       - name: Record immutable provenance
         env:
@@ -215,6 +233,8 @@ jobs:
             --arg production_stage_sha256 "$(sha256sum validation/cohere2_vision/production_stage.py | cut -d ' ' -f1)" \
             --arg production_runtime_sha256 "$(sha256sum validation/cohere2_vision/production_runtime.py | cut -d ' ' -f1)" \
             --arg gcp_worker_sha256 "$(sha256sum validation/cohere2_vision/gcp_worker.py | cut -d ' ' -f1)" \
+            --arg gcp_vm_sha256 "$(sha256sum validation/cohere2_vision/gcp_vm.sh | cut -d ' ' -f1)" \
+            --arg gcp_launcher_sha256 "$(sha256sum validation/cohere2_vision/run-gcp-production.sh | cut -d ' ' -f1)" \
             --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --slurpfile runtime runtime-inventory.json \
             '{
@@ -233,6 +253,8 @@ jobs:
               production_stage_sha256: $production_stage_sha256,
               production_runtime_sha256: $production_runtime_sha256,
               gcp_worker_sha256: $gcp_worker_sha256,
+              gcp_vm_sha256: $gcp_vm_sha256,
+              gcp_launcher_sha256: $gcp_launcher_sha256,
               workflow_url: $workflow_url,
               runtime: $runtime[0]
             }' > image-provenance.json
@@ -246,6 +268,6 @@ jobs:
           path: |
             image-provenance.json
             runtime-inventory.json
-            pytest-collection.txt
+            harness-check.txt
           if-no-files-found: error
           retention-days: 30

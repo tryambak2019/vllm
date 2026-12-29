@@ -21,6 +21,7 @@ from production_stage import (
 )
 
 MAX_LOG_BYTES = 20 * 1024 * 1024
+MAX_LOG_CHUNK_CHARS = 4096
 PHASE_TIMEOUT = 4 * 3600
 PHASES = {
     "inference": ("inference-off", "inference-on", "inference-summary"),
@@ -58,7 +59,7 @@ def _run_phase(command: list[str], log: Path, environment: dict, commit) -> dict
     def drain():
         assert process.stdout is not None
         with log.open("w") as output:
-            for line in process.stdout:
+            for line in iter(lambda: process.stdout.readline(MAX_LOG_CHUNK_CHARS), ""):
                 state["tail"] = (state["tail"] + [line.rstrip()])[-80:]
                 encoded = line.encode(errors="replace")
                 if state["bytes"] + len(encoded) <= MAX_LOG_BYTES:

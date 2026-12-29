@@ -33,12 +33,12 @@ and NVIDIA's [compute capability table](https://developer.nvidia.com/cuda/gpus).
   host pulls the immutable digest before launching an offline container; it
   receives no registry or Hugging Face token.
 - The `Build Cohere2 Vision G4 validation image` workflow starts on a push
-  that changes its workflow file on this validation branch. GitHub requires
-  a workflow file on the default branch for manual dispatch, so a branch-only
-  workflow uses this push trigger. It builds the exact product commit for CUDA
-  13.2 and SM 12.0. Download its
+  that changes its workflow file or GCP harness code on this validation branch.
+  GitHub requires a workflow file on the default branch for manual dispatch,
+  so this branch-only workflow uses the push trigger. It builds the exact
+  product commit for CUDA 13.2 and SM 12.0. Download its
   `image-provenance.json` artifact. The launcher checks the image digest,
-  product commit, architecture, workflow URL, and scorer/runner hashes.
+  product commit, architecture, workflow URL, and scorer/runner/launcher hashes.
 
 ## Stage without a GPU
 
@@ -94,9 +94,9 @@ zone requires a snapshot or copy.
 
 ## Logs, RCA, and cost
 
-The same runner caps each phase log at 20 MiB, keeps an 80-line tail, commits
-resumable per-image JSON, and writes `<mode>-summary.json` with GPU identities,
-elapsed time, return code, and failure classification. GCP also writes
+The same runner caps each phase log at 20 MiB, keeps 80 bounded log chunks,
+commits resumable per-image JSON, and writes `<mode>-summary.json` with GPU
+identities, elapsed time, return code, and failure classification. GCP also writes
 `gcp-attempts/<timestamp>.txt`, GPU inventory, preflight output, and a console
 log on the data disk. A start record without an end record indicates abrupt VM
 termination;

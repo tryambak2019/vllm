@@ -139,12 +139,15 @@ def score_vllm(processor, samples, normalized, model=None):
         )[0]
         token_ids = output.prompt_token_ids
         logprobs = output.prompt_logprobs
-        assert logprobs and len(logprobs) == len(token_ids)
-        scores = [
-            item[token_id].logprob
-            for token_id, item in zip(token_ids[1:], logprobs[1:])
-            if item and token_id != processor.image_token_id and token_id not in IGNORE
-        ]
+        if logprobs is None or len(logprobs) != len(token_ids):
+            raise RuntimeError(f"incomplete prompt logprobs at sample {index}")
+        scores = []
+        for token_id, item in zip(token_ids[1:], logprobs[1:]):
+            if token_id == processor.image_token_id or token_id in IGNORE:
+                continue
+            if item is None or token_id not in item:
+                raise RuntimeError(f"missing prompt logprob at sample {index}")
+            scores.append(item[token_id].logprob)
         state.append(
             {
                 "index": index,
@@ -240,6 +243,26 @@ def ppl(values):
     )
 
 
+def checked_scores(samples, mode):
+    states = [
+        load_state(name, samples)
+        for name in ("vllm-True.json", "vllm-False.json", "transformers.json")
+    ]
+    if any(
+        len(rows) < len(samples) or (mode == "ppl-full" and len(rows) != len(samples))
+        for rows in states
+    ):
+        raise RuntimeError("incomplete PPL scores")
+    on, off, reference = (rows[: len(samples)] for rows in states)
+    if any(
+        on[i]["tokens"] <= 0
+        or len({on[i]["tokens"], off[i]["tokens"], reference[i]["tokens"]}) != 1
+        for i in range(len(samples))
+    ):
+        raise RuntimeError("PPL scored token counts differ")
+    return on, off, reference
+
+
 def main(mode, phase):
     assert mode in ("inference", "inference-smoke", "ppl-smoke", "ppl-full")
     processor = AutoProcessor.from_pretrained(
@@ -279,9 +302,7 @@ def main(mode, phase):
         score_hf(processor, config, samples)
         return
     assert phase == "summary"
-    on = json.loads((RESULTS / "vllm-True.json").read_text())[: len(samples)]
-    off = json.loads((RESULTS / "vllm-False.json").read_text())[: len(samples)]
-    reference = json.loads((RESULTS / "transformers.json").read_text())[: len(samples)]
+    on, off, reference = checked_scores(samples, mode)
     result = {
         "mode": mode,
         "samples": len(samples),

@@ -64,6 +64,11 @@ case $action in
         echo 'NVIDIA driver unavailable' >&2
         exit 1
       }
+      driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1)
+      if (( ${driver%%.*} < 580 )); then
+        echo "NVIDIA driver $driver is too old for CUDA 13.2" >&2
+        exit 1
+      fi
       command -v docker >/dev/null || {
         echo 'Docker unavailable' >&2
         exit 1

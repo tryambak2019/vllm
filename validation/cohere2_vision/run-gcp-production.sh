@@ -42,9 +42,13 @@ jq -e --arg image "$image" \
   echo 'G4 image provenance does not match this validation checkout' >&2
   exit 1
 }
-for file in production_ppl.py production_stage.py production_runtime.py gcp_worker.py; do
-  key=${file%.py}_sha256
-  if [[ $file == production_ppl.py ]]; then key=scorer_sha256; fi
+for file in production_ppl.py production_stage.py production_runtime.py \
+  gcp_worker.py gcp_vm.sh run-gcp-production.sh; do
+  case $file in
+    production_ppl.py) key=scorer_sha256 ;;
+    run-gcp-production.sh) key=gcp_launcher_sha256 ;;
+    *) key=${file%.*}_sha256 ;;
+  esac
   [[ $(jq -r --arg key "$key" '.[$key] // empty' "$VLLM_PROVENANCE") == \
      $(shasum -a 256 "$script_dir/$file" | cut -d ' ' -f 1) ]] || {
     echo "G4 provenance differs from $file" >&2
