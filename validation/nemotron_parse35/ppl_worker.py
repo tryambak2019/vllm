@@ -16,6 +16,8 @@ import torch
 from PIL import Image
 
 IMAGE_TOKEN_ID = 1
+CAPTURED_CONTENT_HW = [17, 65]
+CAPTURED_CANVAS_HW = (32, 128)
 
 
 def _sha256(path: Path) -> str:
@@ -62,6 +64,20 @@ def _inventory() -> dict[str, Any]:
     }
 
 
+def _captured_case(case: dict[str, Any], dataset_dir: Path) -> tuple[dict, str]:
+    image = Image.open(dataset_dir / case["image"]).convert("RGB")
+    content = image.resize(CAPTURED_CONTENT_HW[::-1], Image.Resampling.BICUBIC)
+    canvas = Image.new("RGB", CAPTURED_CANVAS_HW[::-1], (255, 255, 255))
+    canvas.paste(content, (0, 0))
+    canvas_sha256 = hashlib.sha256(canvas.tobytes()).hexdigest()
+    captured = {
+        "prompt": case["prompt"],
+        "image": canvas,
+        "content_hw": CAPTURED_CONTENT_HW,
+    }
+    return captured, canvas_sha256
+
+
 def _ppl(
     model_dir: Path,
     dataset_dir: Path,
@@ -92,15 +108,24 @@ def _ppl(
     if "RadioMBartPrefixForCausalLM" not in model_config.architectures:
         raise AssertionError(f"unexpected architecture: {model_config.architectures}")
 
-    inputs: list[TextPrompt] = [
-        {
-            "prompt": "<pad>" + case["prompt"],
-            "multi_modal_data": {
-                "image": Image.open(dataset_dir / case["image"]).convert("RGB")
-            },
-        }
-        for case in cases
-    ]
+    inputs: list[TextPrompt] = []
+    for case in cases:
+        image = case["image"]
+        inputs.append(
+            {
+                "prompt": "<pad>" + case["prompt"],
+                "multi_modal_data": {
+                    "image": image
+                    if isinstance(image, Image.Image)
+                    else Image.open(dataset_dir / image).convert("RGB")
+                },
+                **(
+                    {"mm_processor_kwargs": {"content_hw": case["content_hw"]}}
+                    if "content_hw" in case
+                    else {}
+                ),
+            }
+        )
     started = time.monotonic()
     outputs = llm.generate(
         inputs,
@@ -153,11 +178,19 @@ def main() -> None:
         "--mm-device-do-normalize", choices=("true", "false"), required=True
     )
     parser.add_argument("--skip-first-text-token", action="store_true")
+    parser.add_argument("--captured-content-hw", action="store_true")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required")
     cases, manifest_sha256 = _load_cases(args.dataset_dir)
+    canvas_sha256 = None
+    if args.captured_content_hw:
+        captured, canvas_sha256 = _captured_case(cases[0], args.dataset_dir)
+        cases = [captured]
+        manifest_sha256 = hashlib.sha256(
+            (manifest_sha256 + canvas_sha256).encode()
+        ).hexdigest()
     started = time.monotonic()
     enabled = args.mm_device_do_normalize == "true"
     ppl, tokens, details = _ppl(
@@ -167,6 +200,9 @@ def main() -> None:
         enabled,
         args.skip_first_text_token,
     )
+    if canvas_sha256 is not None:
+        details["captured_content_hw"] = CAPTURED_CONTENT_HW
+        details["captured_canvas_sha256"] = canvas_sha256
     result = {
         "schema_version": 1,
         "status": "pass" if math.isfinite(ppl) else "error",

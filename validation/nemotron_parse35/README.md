@@ -123,6 +123,12 @@ paths should not be pasted into an upstream PR.
 
 `run-gcp.sh` runs the pinned PPL workers in the locked runtime image on one
 Compute Engine Spot GPU. `--region`, `--zone`, and `--gpu-type` remain options.
+The `content-hw` suite uses the first pinned dataset image as one deterministic
+32-by-128 captured canvas with 17-by-65 content. It passes `content_hw` per
+request to both vLLM normalization modes and checks the canvas fingerprint,
+content dimensions, scored token count, greedy first token, and prompt PPL.
+This checks the captured-input path; it does not replace the 60-case PPL suite
+or compare against the Transformers reference.
 The default is `g4-standard-48` (one 96 GB RTX PRO 6000) in `us-central1-b`.
 The alternative `a100-80gb` uses `a2-ultragpu-1g`. G4 needs a
 `hyperdisk-balanced` boot disk; A2 Ultra uses `pd-balanced` and needs Local SSD
@@ -181,7 +187,7 @@ VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh create \
 VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh stage \
   --project PROJECT_ID
 VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh run \
-  --project PROJECT_ID --suite reference-ppl
+  --project PROJECT_ID --suite content-hw
 bash validation/nemotron_parse35/run-gcp.sh fetch --project PROJECT_ID
 bash validation/nemotron_parse35/run-gcp.sh delete --project PROJECT_ID
 ```
@@ -194,8 +200,9 @@ the project before creation. The launcher rejects a runtime image whose
 source predates changes under `vllm/` or the committed generation test. The
 existing Modal image lock does **not** contain the later local `content_hw` fix
 in the upstream PR worktree. Rebuild and review the immutable GCP image and lock
-before treating a GCP run as validation of that fix. This runner covers PPL
-and reference PPL; Modal remains the generation parity runner.
+before treating a GCP run as validation of that fix. This runner covers PPL,
+reference PPL, and targeted captured-content parity; Modal remains the
+generation parity runner.
 
 Each run writes `config.json`, worker JSON, bounded private logs,
 `comparison.json`, `summary.json`, a file digest manifest, and `rca.json` on

@@ -127,7 +127,7 @@ def run_worker(name: str, command: list[str], run_dir: Path) -> None:
     print(f"{name}: {time.monotonic() - started:.1f}s", flush=True)
 
 
-def compare(run_dir: Path, names: list[str]) -> dict:
+def compare(run_dir: Path, names: list[str], captured: bool = False) -> dict:
     rows = [json.loads((run_dir / f"{name}.json").read_text()) for name in names]
     if any(row["status"] != "pass" for row in rows):
         raise ValueError("worker reported failure")
@@ -136,6 +136,19 @@ def compare(run_dir: Path, names: list[str]) -> dict:
         != 1
     ):
         raise ValueError("workers scored different cases or tokens")
+    if captured:
+        fingerprints = {
+            (
+                tuple(row["details"].get("captured_content_hw", [])),
+                row["details"].get("captured_canvas_sha256"),
+            )
+            for row in rows
+        }
+        if len(fingerprints) != 1 or rows[0]["n_samples"] != 1:
+            raise ValueError("captured canvas or content dimensions mismatch")
+        content_hw, canvas_sha256 = fingerprints.pop()
+        if content_hw != (17, 65) or not canvas_sha256:
+            raise ValueError("captured canvas or content dimensions mismatch")
     if (
         rows[-2]["details"]["generated_token_ids"]
         != rows[-1]["details"]["generated_token_ids"]
@@ -173,6 +186,7 @@ def classify(error: Exception, run_dir: Path, phase: str) -> str:
         ("unrecognized configuration", "checkpoint_loader_contract"),
         ("image digest mismatch", "staged_input_integrity"),
         ("different cases or tokens", "staged_input_integrity"),
+        ("captured canvas or content dimensions mismatch", "staged_input_integrity"),
         ("first-token mismatch", "output_parity_mismatch"),
         ("ppl difference exceeds", "numerical_mismatch"),
     ):
@@ -223,9 +237,11 @@ def run(args: argparse.Namespace) -> None:
                 ]
                 if args.suite == "reference-ppl":
                     command.append("--skip-first-text-token")
+                if args.suite == "content-hw":
+                    command.append("--captured-content-hw")
             run_worker(name, command, run_dir)
         phase = "comparison"
-        comparison = compare(run_dir, names)
+        comparison = compare(run_dir, names, captured=args.suite == "content-hw")
         write_json(run_dir / "comparison.json", comparison)
         write_json(run_dir / "summary.json", comparison)
     except Exception as error:
@@ -267,7 +283,9 @@ def run(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("stage", "run"))
-    parser.add_argument("--suite", choices=("ppl", "reference-ppl"), default="ppl")
+    parser.add_argument(
+        "--suite", choices=("ppl", "reference-ppl", "content-hw"), default="ppl"
+    )
     parser.add_argument("--gpu-name", default="RTX PRO 6000")
     parser.add_argument("--cuda-arch", default="")
     parser.add_argument("--image", default="")

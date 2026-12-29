@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import gcp_guest
+import ppl_worker
+from PIL import Image
 
 HARNESS_DIR = Path(__file__).resolve().parent
 MODAL_APP = HARNESS_DIR / "modal_app.py"
@@ -42,6 +44,21 @@ public_execution = CONTROLS["_public_execution"]
 
 
 class HarnessControlsTest(unittest.TestCase):
+    def test_captured_case_preserves_content_and_pads_canvas(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            dataset_dir = Path(temporary)
+            Image.new("RGB", (40, 20), (20, 80, 140)).save(dataset_dir / "source.png")
+            case, fingerprint = ppl_worker._captured_case(
+                {"prompt": "question", "image": "source.png"}, dataset_dir
+            )
+            self.assertEqual(case["prompt"], "question")
+            self.assertEqual(case["content_hw"], [17, 65])
+            self.assertEqual(case["image"].size, (128, 32))
+            self.assertEqual(case["image"].getpixel((64, 16)), (20, 80, 140))
+            self.assertEqual(case["image"].getpixel((65, 16)), (255, 255, 255))
+            self.assertEqual(case["image"].getpixel((64, 17)), (255, 255, 255))
+            self.assertEqual(len(fingerprint), 64)
+
     def test_gcp_ppl_comparison_requires_matching_scored_tokens(self):
         with tempfile.TemporaryDirectory() as temporary:
             run_dir = Path(temporary)
@@ -67,6 +84,32 @@ class HarnessControlsTest(unittest.TestCase):
             (run_dir / "on.json").write_text(json.dumps(changed))
             with self.assertRaisesRegex(ValueError, "different cases or tokens"):
                 gcp_guest.compare(run_dir, names)
+
+    def test_gcp_captured_comparison_rejects_different_canvas(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            for name, canvas_hash in (("off", "a" * 64), ("on", "b" * 64)):
+                result = {
+                    "status": "pass",
+                    "ppl": 500.0,
+                    "cases_sha256": "same-cases",
+                    "n_samples": 1,
+                    "n_tokens": 100,
+                    "details": {
+                        "generated_token_ids": [[42]],
+                        "captured_content_hw": [17, 65],
+                        "captured_canvas_sha256": canvas_hash,
+                    },
+                }
+                (run_dir / f"{name}.json").write_text(json.dumps(result))
+            with self.assertRaisesRegex(ValueError, "captured canvas"):
+                gcp_guest.compare(run_dir, ["off", "on"], captured=True)
+            result["details"]["captured_canvas_sha256"] = "a" * 64
+            (run_dir / "on.json").write_text(json.dumps(result))
+            self.assertEqual(
+                gcp_guest.compare(run_dir, ["off", "on"], captured=True)["status"],
+                "pass",
+            )
 
     def test_gcp_rca_classifies_error_without_exposing_log_text(self):
         with tempfile.TemporaryDirectory() as temporary:

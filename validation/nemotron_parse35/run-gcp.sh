@@ -26,7 +26,7 @@ Options:
   --zone ZONE                  default REGION-b (verify availability)
   --gpu-type rtx-pro-6000|a100-80gb  default rtx-pro-6000
   --instance NAME              default parse35-ppl-spot
-  --suite ppl|reference-ppl    default reference-ppl
+  --suite ppl|reference-ppl|content-hw  default reference-ppl
   --subnet SUBNET              default default
   --network-mode public|private default public; public requires IAP-only SSH rules
 
@@ -68,7 +68,7 @@ if [[ -z $zone ]]; then
   fi
 fi
 [[ $zone == "$region"-[a-z] ]] || fail 'zone must belong to region'
-[[ $suite == ppl || $suite == reference-ppl ]] || fail 'invalid suite'
+[[ $suite == ppl || $suite == reference-ppl || $suite == content-hw ]] || fail 'invalid suite'
 [[ $network_mode == public || $network_mode == private ]] || fail 'invalid network mode'
 command -v gcloud >/dev/null || fail 'gcloud CLI is required'
 command -v jq >/dev/null || fail 'jq is required'
