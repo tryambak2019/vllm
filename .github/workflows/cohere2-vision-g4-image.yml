@@ -12,6 +12,7 @@ on:
       - validation/cohere2_vision/gcp_worker.py
       - validation/cohere2_vision/gcp_vm.sh
       - validation/cohere2_vision/run-gcp-production.sh
+      - validation/cohere2_vision/test_gcp_launcher.sh
       - validation/cohere2_vision/test_production_harness.py
   workflow_dispatch:
 
@@ -39,6 +40,9 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Verify GCP launcher lifecycle without GCP
+        run: bash validation/cohere2_vision/test_gcp_launcher.sh
 
       # Pin product code independently so harness edits reuse all product layers.
       - name: Check out product commit

@@ -15,12 +15,18 @@ action=${1:-}
 }
 : "${GCP_PROJECT_ID:?Set GCP_PROJECT_ID}"
 : "${GCP_ZONE:?Set GCP_ZONE to a G4 zone}"
-: "${GCP_SUBNET:?Set GCP_SUBNET to a private subnet with Cloud NAT and IAP SSH}"
 : "${GCP_VALIDATION_DISK:?Set GCP_VALIDATION_DISK}"
+: "${GCP_SSH_CIDR:?Set GCP_SSH_CIDR to your public IPv4 address/32}"
+GCP_SUBNET=${GCP_SUBNET:-default}
 [[ $GCP_PROJECT_ID =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || exit 1
 [[ $GCP_ZONE =~ ^[a-z]+-[a-z0-9]+[0-9]-[a-z]$ ]] || exit 1
 [[ $GCP_SUBNET =~ ^[a-z][a-z0-9-]{0,62}$ ]] || exit 1
 [[ $GCP_VALIDATION_DISK =~ ^[a-z][a-z0-9-]{0,62}$ ]] || exit 1
+[[ $GCP_SSH_CIDR =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/32$ ]] || exit 1
+IFS=. read -r -a octets <<< "${GCP_SSH_CIDR%/32}"
+for octet in "${octets[@]}"; do
+  (( 10#$octet <= 255 )) || exit 1
+done
 
 gc=(gcloud --project="$GCP_PROJECT_ID")
 compute=("${gc[@]}" compute)
@@ -85,16 +91,74 @@ else
   }
 fi
 
-vm="cohere-$(date -u +%m%d%H%M%S)-$RANDOM"
-common=(--zone="$GCP_ZONE" --subnet="$GCP_SUBNET" --no-address
+region=${GCP_ZONE%-*}
+network_url=$("${compute[@]}" networks subnets describe "$GCP_SUBNET" \
+  --region="$region" --format='value(network)')
+network=${network_url##*/}
+[[ $network =~ ^[a-z][a-z0-9-]{0,62}$ ]] || {
+  echo 'Could not identify the subnet network' >&2
+  exit 1
+}
+
+vm="cohere-$(date -u +%m%d%H%M%S)-$RANDOM$RANDOM"
+deny_rule="$vm-deny"
+allow_rule="$vm-ssh"
+vm_may_exist=0
+deny_created=0
+allow_created=0
+common=(--zone="$GCP_ZONE" --subnet="$GCP_SUBNET" --tags="$vm"
   --boot-disk-size=150GB --boot-disk-type=hyperdisk-balanced
   --disk="name=$GCP_VALIDATION_DISK,device-name=cohere-validation,mode=rw,auto-delete=no"
-  --metadata=enable-oslogin=TRUE)
+  --metadata=enable-oslogin=TRUE --max-run-duration=21600s
+  --instance-termination-action=DELETE)
 cleanup() {
-  "${compute[@]}" instances delete "$vm" --zone="$GCP_ZONE" --quiet \
-    >/dev/null 2>&1 || true
+  local status=$? remaining
+  trap - EXIT INT TERM
+  if (( vm_may_exist )); then
+    if ! remaining=$("${compute[@]}" instances list --zones="$GCP_ZONE" \
+      --filter="name=$vm" --format='value(name)'); then
+      echo "Could not verify whether VM $vm still exists; keeping firewall rules" >&2
+      exit 1
+    fi
+    if [[ $remaining == "$vm" ]] && \
+      ! "${compute[@]}" instances delete "$vm" --zone="$GCP_ZONE" --quiet; then
+      echo "Could not delete VM $vm; keeping firewall rules" >&2
+      exit 1
+    fi
+    if ! remaining=$("${compute[@]}" instances list --zones="$GCP_ZONE" \
+      --filter="name=$vm" --format='value(name)'); then
+      echo "Could not verify deletion of VM $vm; keeping firewall rules" >&2
+      exit 1
+    fi
+    if [[ -n $remaining ]]; then
+      echo "VM $vm remains; keeping firewall rules" >&2
+      exit 1
+    fi
+  fi
+  if (( allow_created )) && \
+    ! "${compute[@]}" firewall-rules delete "$allow_rule" --quiet; then
+    echo "Could not delete firewall rule $allow_rule" >&2
+    status=1
+  fi
+  if (( deny_created )) && \
+    ! "${compute[@]}" firewall-rules delete "$deny_rule" --quiet; then
+    echo "Could not delete firewall rule $deny_rule" >&2
+    status=1
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"${compute[@]}" firewall-rules create "$deny_rule" --network="$network" \
+  --direction=INGRESS --priority=1000 --action=DENY --rules=all \
+  --source-ranges=0.0.0.0/0 --target-tags="$vm" --no-enable-logging
+deny_created=1
+"${compute[@]}" firewall-rules create "$allow_rule" --network="$network" \
+  --direction=INGRESS --priority=900 --action=ALLOW --rules=tcp:22 \
+  --source-ranges="$GCP_SSH_CIDR" --target-tags="$vm" --no-enable-logging
+allow_created=1
+vm_may_exist=1
 if [[ $action == stage ]]; then
   "${compute[@]}" instances create "$vm" "${common[@]}" \
     --machine-type=n4-standard-16 \
@@ -111,13 +175,12 @@ else
     --machine-type=g4-standard-192 \
     --image-family=pytorch-2-9-cu129-ubuntu-2204-nvidia-580 \
     --image-project=ml-images --maintenance-policy=TERMINATE \
-    --provisioning-model=SPOT --instance-termination-action=DELETE \
-    --preemption-notice-duration=120s --max-run-duration=21600s \
+    --provisioning-model=SPOT --preemption-notice-duration=120s \
     --no-service-account --no-scopes
 fi
 
-ssh=("${compute[@]}" ssh "$vm" --zone="$GCP_ZONE" --tunnel-through-iap)
-scp=("${compute[@]}" scp --zone="$GCP_ZONE" --tunnel-through-iap)
+ssh=("${compute[@]}" ssh "$vm" --zone="$GCP_ZONE")
+scp=("${compute[@]}" scp --zone="$GCP_ZONE")
 "${scp[@]}" --recurse "$script_dir" "$vm:~/"
 if [[ $action == stage ]]; then
   "${ssh[@]}" --command="bash ~/cohere2_vision/gcp_vm.sh stage '$image' '$GCP_PROJECT_ID' '$GCP_HF_SECRET'"

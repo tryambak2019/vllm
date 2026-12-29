@@ -16,13 +16,12 @@ and NVIDIA's [compute capability table](https://developer.nvidia.com/cuda/gpus).
 - Choose a zone with full G4 GPUs, such as `us-central1-b`, and confirm
   `g4-standard-192` Spot quota and capacity. Listing a machine type in a zone
   does not guarantee a Spot allocation.
-- Configure a private subnet with Cloud NAT for downloads and public GHCR image
-  pulls. Allow IAP TCP forwarding to SSH on port 22, enable OS Login, and grant
-  the operator appropriate IAP, OS Admin Login (for `sudo`), and Compute
-  permissions. The VMs have
-  no external IP. See [IAP TCP forwarding](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding),
-  [OS Login](https://docs.cloud.google.com/compute/docs/oslogin/set-up-oslogin),
-  and [Cloud NAT](https://docs.cloud.google.com/nat/docs/overview).
+- Use an existing subnet with external IPv4 access. The launcher defaults to the
+  `default` subnet and creates temporary firewall rules for each public-IP VM.
+  Set `GCP_SSH_CIDR` to the public IPv4 address of the machine running `gcloud`,
+  followed by `/32`. The operator needs OS Admin Login (for `sudo`), Compute
+  instance and firewall permissions. See [OS Login](https://docs.cloud.google.com/compute/docs/oslogin/set-up-oslogin)
+  and [VPC firewall rules](https://docs.cloud.google.com/firewall/docs/firewalls).
 - Create a dedicated CPU staging service account with
   `roles/secretmanager.secretAccessor` **on only the Hugging Face secret**.
   The G4 Spot VM has no service account. Grant the operator the ability to
@@ -42,13 +41,14 @@ and NVIDIA's [compute capability table](https://developer.nvidia.com/cuda/gpus).
 
 ## Stage without a GPU
 
-Set the project, zone, private subnet, disk name, staging account, secret name,
-and immutable image. The CLI needs `gcloud`, `jq`, and `shasum` locally.
+Set the project, zone, operator IPv4 address, disk name, staging account, secret
+name, and immutable image. Set `GCP_SUBNET` only when not using the `default`
+subnet. The CLI needs `gcloud`, `jq`, and `shasum` locally.
 
 ```bash
 export GCP_PROJECT_ID=YOUR_PROJECT
 export GCP_ZONE=us-central1-b
-export GCP_SUBNET=YOUR_PRIVATE_SUBNET
+export GCP_SSH_CIDR=YOUR_PUBLIC_IPV4/32
 export GCP_VALIDATION_DISK=cohere-vision-validation
 export GCP_STAGE_SERVICE_ACCOUNT=cohere-stage@YOUR_PROJECT.iam.gserviceaccount.com
 export GCP_HF_SECRET=YOUR_HF_TOKEN_SECRET
@@ -58,7 +58,7 @@ validation/cohere2_vision/run-gcp-production.sh stage
 ```
 
 `stage` creates one 500 GB Hyperdisk Balanced volume and a temporary N4 CPU
-VM. It downloads the gated checkpoint and pinned dataset, checks the same
+VM with an ephemeral public IP. It downloads the gated checkpoint and pinned dataset, checks the same
 60 prompts and 8192-token limit as Modal, writes a staging marker, and deletes
 the CPU VM. The token comes from Secret Manager to a temporary RAM file and
 is mounted read-only into the staging container. The disk survives VM deletion.
@@ -82,15 +82,23 @@ VLLM_GCP_GPU_APPROVED=1 VLLM_PPL_REVIEWER_REQUESTED=1 \
   validation/cohere2_vision/run-gcp-production.sh ppl-full
 ```
 
-The launcher only creates a GPU VM with `--provisioning-model=SPOT`. It uses
-`--instance-termination-action=DELETE`, a six-hour maximum run duration, and
-120-second preemption notice. The validation Hyperdisk has `auto-delete=no`.
+The launcher only creates a GPU VM with `--provisioning-model=SPOT`. All three
+temporary VM types have a six-hour maximum run duration and automatic deletion;
+the GPU VM also has a 120-second preemption notice. Before VM creation, the
+launcher creates uniquely named firewall rules that deny ingress to the VM tag
+except SSH from `GCP_SSH_CIDR`. It deletes the VM first and then its firewall
+rules after every attempt, including failed runs. If it cannot verify VM
+deletion, it keeps the rules and reports the failure. The validation Hyperdisk
+has `auto-delete=no`.
 Each run pulls the pinned image, checks all four GPU capabilities and memory,
 and runs the scorer with container network disabled. The VM is deleted when
 the command returns; a retry reattaches the same disk and skips completed
 per-image outputs. [Spot VMs can be preempted at any time](https://docs.cloud.google.com/compute/docs/instances/spot),
 so a partial phase may need rerunning. The disk is zonal; recovery in another
-zone requires a snapshot or copy.
+zone requires a snapshot or copy. A client crash can leave the VM and its
+firewall rules behind; check for `cohere-` resources after such a crash and
+delete an orphaned rule only after its VM is gone. If your public IP changes,
+update `GCP_SSH_CIDR` before the next attempt.
 
 ## Logs, RCA, and cost
 
@@ -108,8 +116,10 @@ these files after the GPU VM has been deleted.
 As of December 2026, Google lists `g4-standard-192` at **$9/hour Spot** in
 Iowa; Spot prices change. A 500 GB standalone Hyperdisk Balanced volume costs
 about **$40/month for capacity**, plus provisioned throughput and IOPS above
-the included baseline. Temporary CPU and boot disk time, Cloud NAT, and data
-transfer add to the bill. See [G4 pricing](https://cloud.google.com/products/compute/pricing/accelerator-optimized)
+the included baseline. Temporary CPU and boot disk time, public IPs, and data
+transfer add to the bill; VPC firewall rules are free. See [G4 pricing](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
+[IP pricing](https://cloud.google.com/vpc/network-pricing),
+[firewall pricing](https://cloud.google.com/firewall/pricing),
 and [Hyperdisk pricing](https://cloud.google.com/products/block-storage).
 Delete the validation disk when its checkpoint and results are no longer needed:
 `gcloud compute disks delete "$GCP_VALIDATION_DISK" --zone="$GCP_ZONE"`.
