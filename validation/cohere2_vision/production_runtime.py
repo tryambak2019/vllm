@@ -83,6 +83,8 @@ def _run_phase(command: list[str], log: Path, environment: dict, commit) -> dict
         os.killpg(process.pid, signal.SIGKILL)
     returncode = process.wait()
     reader.join()
+    assert process.stdout is not None
+    process.stdout.close()
     return {
         "returncode": returncode,
         "timed_out": timed_out,
