@@ -78,19 +78,6 @@ elif [[ $action != results ]]; then
   fi
 fi
 
-disk_users=$("${compute[@]}" disks describe "$GCP_VALIDATION_DISK" \
-  --zone="$GCP_ZONE" --format=json 2>/dev/null || true)
-if [[ -z $disk_users ]]; then
-  [[ $action == stage ]] || { echo 'Stage the checkpoint first' >&2; exit 1; }
-  "${compute[@]}" disks create "$GCP_VALIDATION_DISK" \
-    --zone="$GCP_ZONE" --type=hyperdisk-balanced --size=500GB
-else
-  jq -e '((.users // []) | length) == 0' <<<"$disk_users" >/dev/null || {
-    echo 'Validation disk is attached to another VM' >&2
-    exit 1
-  }
-fi
-
 region=${GCP_ZONE%-*}
 network_url=$("${compute[@]}" networks subnets describe "$GCP_SUBNET" \
   --region="$region" --format='value(network)')
@@ -158,6 +145,18 @@ deny_created=1
   --direction=INGRESS --priority=900 --action=ALLOW --rules=tcp:22 \
   --source-ranges="$GCP_SSH_CIDR" --target-tags="$vm" --no-enable-logging
 allow_created=1
+disk_users=$("${compute[@]}" disks describe "$GCP_VALIDATION_DISK" \
+  --zone="$GCP_ZONE" --format=json 2>/dev/null || true)
+if [[ -z $disk_users ]]; then
+  [[ $action == stage ]] || { echo 'Stage the checkpoint first' >&2; exit 1; }
+  "${compute[@]}" disks create "$GCP_VALIDATION_DISK" \
+    --zone="$GCP_ZONE" --type=hyperdisk-balanced --size=500GB
+else
+  jq -e '((.users // []) | length) == 0' <<<"$disk_users" >/dev/null || {
+    echo 'Validation disk is attached to another VM' >&2
+    exit 1
+  }
+fi
 vm_may_exist=1
 if [[ $action == stage ]]; then
   "${compute[@]}" instances create "$vm" "${common[@]}" \

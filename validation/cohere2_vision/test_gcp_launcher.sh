@@ -25,7 +25,10 @@ cat > "$scratch/gcloud" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_GCLOUD_LOG"
 case " $* " in
-  *' compute disks describe '*) printf '{"users":[]}\n' ;;
+  *' compute disks describe '*)
+    [[ ${FAKE_DISK_MISSING:-0} != 1 || -f $FAKE_DISK_FILE ]] || exit 1
+    printf '{"users":[]}\n' ;;
+  *' compute disks create '*) touch "$FAKE_DISK_FILE" ;;
   *' compute networks subnets describe '*)
     printf 'https://www.googleapis.com/compute/v1/projects/test/global/networks/default\n' ;;
   *' compute firewall-rules create '*)
@@ -45,6 +48,7 @@ EOF
 chmod +x "$scratch/gcloud"
 export PATH="$scratch:$PATH"
 export FAKE_GCLOUD_LOG="$scratch/gcloud.log" FAKE_VM_FILE="$scratch/vm"
+export FAKE_DISK_FILE="$scratch/disk"
 export GCP_PROJECT_ID=gcplab20250706 GCP_ZONE=us-central1-b
 export GCP_SSH_CIDR=203.0.113.5/32 GCP_VALIDATION_DISK=cohere-test
 export VLLM_PROVENANCE="$scratch/provenance.json" VLLM_IMAGE="$image"
@@ -67,9 +71,16 @@ awk '
 [[ $(< "$FAKE_GCLOUD_LOG") == *--max-run-duration=21600s* ]]
 
 : > "$FAKE_GCLOUD_LOG"
-GCP_STAGE_SERVICE_ACCOUNT=cohere@test.iam.gserviceaccount.com \
+FAKE_DISK_MISSING=1 GCP_STAGE_SERVICE_ACCOUNT=cohere@test.iam.gserviceaccount.com \
   GCP_HF_SECRET=test-secret "$script_dir/run-gcp-production.sh" stage
 [[ $(< "$FAKE_GCLOUD_LOG") == *--service-account=cohere@test.iam.gserviceaccount.com* ]]
+[[ -f $FAKE_DISK_FILE ]]
+awk '
+  /firewall-rules create .*ssh/ {allow=NR}
+  /disks create/ {disk=NR}
+  /instances create/ {vm=NR}
+  END {exit !(allow < disk && disk < vm)}
+' "$FAKE_GCLOUD_LOG"
 [[ ! -f $FAKE_VM_FILE ]]
 
 : > "$FAKE_GCLOUD_LOG"
@@ -79,11 +90,15 @@ VLLM_GCP_GPU_APPROVED=1 "$script_dir/run-gcp-production.sh" inference
 [[ ! -f $FAKE_VM_FILE ]]
 
 : > "$FAKE_GCLOUD_LOG"
-if FAKE_FAIL_ALLOW=1 "$script_dir/run-gcp-production.sh" results \
-  "$scratch/results" > /dev/null 2> "$scratch/failure.log"; then
+rm -f "$FAKE_DISK_FILE"
+if FAKE_DISK_MISSING=1 FAKE_FAIL_ALLOW=1 \
+  GCP_STAGE_SERVICE_ACCOUNT=cohere@test.iam.gserviceaccount.com \
+  GCP_HF_SECRET=test-secret "$script_dir/run-gcp-production.sh" stage \
+  > /dev/null 2> "$scratch/failure.log"; then
   echo 'Expected firewall creation failure' >&2
   exit 1
 fi
+[[ ! -f $FAKE_DISK_FILE ]]
 [[ ! -f $FAKE_VM_FILE ]]
 [[ $(< "$FAKE_GCLOUD_LOG") == *'firewall-rules delete'*-deny* ]]
 
