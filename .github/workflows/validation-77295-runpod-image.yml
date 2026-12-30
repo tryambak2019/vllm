@@ -1,0 +1,210 @@
+name: Build Parse 3.5 PR validation image
+
+on:
+  push:
+    branches:
+      - validation/pr-77295-runpod
+    paths:
+      - .github/workflows/validation-77295-runpod-image.yml
+      - validation/nemotron_parse35/**
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-nemotron-parse35
+  WRAPPER_NAME: ghcr.io/${{ github.repository_owner }}/vllm-nemotron-parse35-runpod
+  SOURCE_COMMIT: 4a61b86dd2d814e10e7e1bb4d284ea183e3b71d6
+  PRECOMPILED_COMMIT: 32a5b8bc8b30fc18d3874560309a08ce29b8eaa0
+  CUDA_ARCHITECTURE: '8.6'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact source and wheel boundary
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$SOURCE_COMMIT" HEAD
+          git merge-base --is-ancestor "$PRECOMPILED_COMMIT" "$SOURCE_COMMIT"
+          git diff --quiet "$SOURCE_COMMIT"..HEAD -- \
+            CMakeLists.txt cmake csrc docker/Dockerfile pyproject.toml \
+            requirements rust setup.py tests tools vllm
+          git diff --quiet "$PRECOMPILED_COMMIT".."$SOURCE_COMMIT" -- \
+            CMakeLists.txt cmake csrc rust
+          curl -fsSL \
+            "https://wheels.vllm.ai/$PRECOMPILED_COMMIT/cu132/vllm/metadata.json" |
+            jq -e 'any(.[]; .package_name == "vllm" and
+              (.platform_tag | contains("x86_64")))' >/dev/null
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+      - uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Checkpoint dependency foundation
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:pr77295-base-8.6
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-base,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            torch_cuda_arch_list=8.6
+            max_jobs=4
+          provenance: false
+      - run: docker buildx prune --all --force
+      - name: Checkpoint source wheel
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:pr77295-wheel-8.6
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.6
+            max_jobs=4
+          provenance: false
+      - run: docker buildx prune --all --force
+      - name: Checkpoint test dependencies
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: test-deps
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:pr77295-test-deps-8.6
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-test-deps
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-test-deps,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=8.6
+            max_jobs=4
+          provenance: false
+      - run: docker buildx prune --all --force
+      - name: Build exact source test image
+        id: runtime
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: test
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:pr77295-${{ github.sha }}-8.6
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-test-deps
+            type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-test
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:pr77295-cache-test,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_USE_PRECOMPILED=1
+            VLLM_MERGE_BASE_COMMIT=${{ env.PRECOMPILED_COMMIT }}
+            VLLM_MAIN_CUDA_VERSION=13.2
+            VLLM_BUILD_COMMIT=${{ env.SOURCE_COMMIT }}
+            VLLM_BUILD_PIPELINE=github-actions
+            torch_cuda_arch_list=8.6
+            max_jobs=4
+          provenance: mode=max
+          sbom: true
+      - name: Resolve runtime AMD64 image
+        id: runtime_digest
+        env:
+          INDEX_DIGEST: ${{ steps.runtime.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest=$(docker buildx imagetools inspect \
+            "$IMAGE_NAME@$INDEX_DIGEST" --raw)
+          digest=$(jq -r 'if has("manifests") then
+            [.manifests[] | select(.platform.os == "linux" and
+              .platform.architecture == "amd64") |
+              select((.annotations["vnd.docker.reference.type"] // "")
+                != "attestation-manifest") | .digest][0] // empty
+            else empty end' <<< "$manifest")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$IMAGE_NAME@$digest" >> "$GITHUB_OUTPUT"
+      - name: Collect exact tests on CPU
+        env:
+          RUNTIME_IMAGE: ${{ steps.runtime_digest.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python3 "$RUNTIME_IMAGE" -m pytest \
+            --collect-only -q \
+            tests/models/multimodal/generation_ppl_test/test_nemotron_parse35.py \
+            tests/models/multimodal/generation/test_nemotron_parse_35.py \
+            > pytest-collection.txt
+          grep -F 'test_ppl[True]' pytest-collection.txt
+          grep -F 'test_ppl[False]' pytest-collection.txt
+          grep -F 'test_captured_content_hw_matches_host_normalization' \
+            pytest-collection.txt
+      - name: Build SSH wrapper
+        id: wrapper
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: validation/nemotron_parse35/Dockerfile.runpod
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.WRAPPER_NAME }}:pr77295-${{ github.sha }}-8.6
+          build-args: |
+            RUNTIME_IMAGE=${{ steps.runtime_digest.outputs.image }}
+            RUNTIME_SOURCE_COMMIT=${{ env.SOURCE_COMMIT }}
+            CUDA_ARCHITECTURE=8.6
+          provenance: mode=max
+          sbom: true
+      - name: Record immutable Runpod image
+        env:
+          INDEX_DIGEST: ${{ steps.wrapper.outputs.digest }}
+          RUNTIME_IMAGE: ${{ steps.runtime_digest.outputs.image }}
+        run: |
+          set -euo pipefail
+          manifest=$(docker buildx imagetools inspect \
+            "$WRAPPER_NAME@$INDEX_DIGEST" --raw)
+          digest=$(jq -r 'if has("manifests") then
+            [.manifests[] | select(.platform.os == "linux" and
+              .platform.architecture == "amd64") |
+              select((.annotations["vnd.docker.reference.type"] // "")
+                != "attestation-manifest") | .digest][0] // empty
+            else empty end' <<< "$manifest")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg image "$WRAPPER_NAME@$digest" \
+            --arg source "$SOURCE_COMMIT" --arg runtime "$RUNTIME_IMAGE" \
+            '{images: {"8.6": {cuda_architecture: "8.6", image: $image,
+              source_commit: $source, runtime_image: $runtime}}}' \
+            > runpod-images.json
+          cat runpod-images.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runpod-pr77295-image-${{ github.sha }}
+          path: |
+            runpod-images.json
+            pytest-collection.txt
+          if-no-files-found: error
