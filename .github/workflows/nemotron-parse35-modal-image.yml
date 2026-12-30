@@ -63,18 +63,16 @@ jobs:
       - name: Detect runtime-image inputs
         id: detect
         env:
-          BEFORE: ${{ github.event.before }}
           REBUILD_RUNTIME: ${{ inputs.rebuild_runtime }}
         run: |
           set -euo pipefail
+          source="$(jq -er '.source_commit' \
+            validation/nemotron_parse35/runtime-image.json)"
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$source" HEAD
           if [[ "$REBUILD_RUNTIME" == true ]]; then
             changed=true
-          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            changed=false
-          elif [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || \
-               [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
-            changed=true
-          elif git diff --quiet "$BEFORE"..HEAD -- \
+          elif git diff --quiet "$source"..HEAD -- \
             CMakeLists.txt cmake csrc docker/Dockerfile pyproject.toml \
             requirements rust setup.py \
             tests/models/multimodal/generation/test_nemotron_parse_35.py \
@@ -156,6 +154,7 @@ jobs:
     needs: [changes, harness]
     if: >-
       github.event_name == 'workflow_dispatch' &&
+      inputs.rebuild_runtime == true &&
       needs.changes.outputs.runtime_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
