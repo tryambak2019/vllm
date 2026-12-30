@@ -99,6 +99,11 @@ jobs:
           set -euo pipefail
           python3 -m compileall -q validation/nemotron_parse35
 
+      - name: Test host-side GCP quota gate
+        run: |
+          set -euo pipefail
+          python3 validation/nemotron_parse35/test_gcp_quota.py
+
       - name: Verify the locked runtime boundary
         if: needs.changes.outputs.runtime_changed == 'false'
         env:
