@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE}
+ARG RUNTIME_SOURCE_COMMIT
+ARG CUDA_ARCHITECTURE
+LABEL ai.vllm.validation.runtime-commit="${RUNTIME_SOURCE_COMMIT}" \
+      ai.vllm.validation.cuda-architecture="${CUDA_ARCHITECTURE}"
+
+RUN apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      openssh-server && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /run/sshd /root/.ssh /models /dataset /results
+
+COPY validation/nemotron_parse35/runpod-entrypoint.sh /usr/local/bin/runpod-entrypoint
+RUN chmod 755 /usr/local/bin/runpod-entrypoint
+
+EXPOSE 22
+ENTRYPOINT ["/usr/local/bin/runpod-entrypoint"]
