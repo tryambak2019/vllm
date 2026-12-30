@@ -1,8 +1,9 @@
 # Nemotron Parse 3.5 GPU validation harness
 
-This fork-only harness validates Parse 3.5 device-side normalization without
-spending GPU time on compilation or downloads. It is validation infrastructure,
-not part of the upstream product PR.
+This fork-only harness validates Parse 3.5 device-side normalization. GitHub
+builds the runtime image; Modal stages inputs on a CPU, while the one-shot GCP
+runner stages on its GPU VM. This is validation infrastructure, not part of
+the upstream product PR.
 
 ## Grounded configuration
 
@@ -124,118 +125,77 @@ paths should not be pasted into an upstream PR.
 
 `run-gcp.sh` runs the pinned PPL workers in the locked runtime image on one
 Compute Engine Spot GPU. `--region`, `--zone`, and `--gpu-type` remain options.
-The `content-hw` suite uses the first pinned dataset image as one deterministic
-32-by-128 captured canvas with 17-by-65 content. It passes `content_hw` per
-request to both vLLM normalization modes and checks the canvas fingerprint,
-content dimensions, scored token count, greedy first token, and prompt PPL.
-This checks the captured-input path; it does not replace the 60-case PPL suite
-or compare against the Transformers reference.
-The default is `g4-standard-48` (one 96 GB RTX PRO 6000) in `us-central1-b`.
-The alternative `a100-80gb` uses `a2-ultragpu-1g`. G4 needs a
-`hyperdisk-balanced` boot disk; A2 Ultra uses `pd-balanced` and needs Local SSD
-discard enabled with a 45-minute stop limit. Both runs check for one CUDA
-device and at least 44 GiB of device memory.
-The A100 default zone in `us-central1` is `us-central1-c`.
+The default is `g4-standard-48` (one 96 GB RTX PRO 6000) in `us-central1-b`;
+`a100-80gb` selects `a2-ultragpu-1g` and defaults to `us-central1-c`.
+G4 uses a `hyperdisk-balanced` boot disk; A2 Ultra uses `pd-balanced` and
+requires Local SSD discard at the 240-minute runtime limit. Both GPU shapes must
+expose exactly one CUDA device with at least 44 GiB of device memory.
 
-The read-only `quota` mode checks the selected GPU's regional Spot quota and
-available `GPUS_ALL_REGIONS` quota before image or firewall setup. This runner
-requires one GPU in each scope; a regional limit of one does not permit a VM
-while the global limit is zero or already fully used. `preflight` and `create`
-apply the same gate. A quota pass does not guarantee Spot capacity. For this
-one-GPU workload, staging stays on the GPU VM under its 45-minute run limit;
-the four-GPU Cohere harness's separate CPU staging disk is not required here.
+The read-only `quota` mode checks the selected regional Spot quota and available
+`GPUS_ALL_REGIONS` quota. `preflight` also checks the machine, image, subnet,
+immutable runtime lock, and operator IPv4 `/32`. A quota pass does not guarantee
+Spot capacity, firewall administration permission, or SSH reachability. The
+Modal `runtime-image.json` targets compute capability 8.9 and cannot be used
+on G4. Keep the GCP-specific `gcp-runtime-image.json` local and Git ignored;
+it must pin the reviewed runnable image digest, source commit, and architecture
+(`12.0` for G4 or `8.0` for A100).
 
-The Modal `runtime-image.json` records CUDA architecture 8.9 and is rejected
-for GCP. The GCP runner requires a separate `gcp-runtime-image.json` with
-`image` (immutable `@sha256` reference), `source_commit` (full 40-character
-commit), and `cuda_architecture` (`12.0` for G4 or `8.0` for A100). The
-workflow's `cuda_architecture` dispatch input builds an architecture-specific
-digest and records these fields in `image-provenance.json`. Copy the verified
-fields into the local, ignored GCP lock after reviewing the build. The source
-commit must be an ancestor of this harness branch and include the PR fix being
-validated.
-The precompiled extension payload and device compatibility still require a
-live GPU smoke check; a successful CPU image build alone cannot prove them.
+`execute` is one billed operation. It creates a unique public-IP Spot VM and
+two temporary VPC firewall rules scoped to that VM's tag. The priority-1000
+deny rule blocks all ingress, including the default network's broad SSH rule;
+the priority-900 allow rule admits TCP 22 only from the operator's public IPv4
+`/32`. Rules are created before the VM, and the cleanup trap deletes the VM
+before removing its rules. SSH and SCP use the VM's public IP directly. The VM
+has no service account; scoring runs without container networking. Cloud NAT
+and persistent project-wide firewall rules are not needed. Audit any
+higher-priority firewall policies before `execute`; the launcher cannot prove
+effective ingress policy.
 
-The default `--network-mode public` gives the VM an ephemeral external IPv4
-address so it can download signed packages, the public GHCR image, and pinned
-Hugging Face inputs without Cloud NAT. The address is released when a Spot VM
-stops or is deleted. `--network-mode private` instead uses no external IP and
-requires Cloud NAT on the chosen subnet. Neither mode attaches a service
-account. SSH and SCP force IAP tunneling.
+The same VM downloads and hashes the pinned model and dataset, rechecks those
+hashes, runs the selected suite, and writes private phase logs and RCA files.
+The launcher fetches results on success or failure while the VM is reachable.
+On a successful fetch, cleanup deletes the VM and boot disk. If fetch fails,
+it deletes the VM but retains the boot disk for recovery; the disk remains
+billable until deleted. Google also deletes the VM on Spot preemption or at
+the 240-minute limit, while the non-auto-delete boot disk survives. If an API
+delete call fails, cleanup keeps the restrictive firewall rules and reports
+the VM name. After a hard client termination, inspect and remove any orphan
+VM and rules before another run. The time limit bounds running compute time,
+not retained disk charges or Spot availability. A separate CPU staging disk
+is not used for this smaller one-GPU workload, so each `execute` downloads
+inputs again.
 
-For public mode, create two firewall rules on the VM's VPC before preflight:
-
-```bash
-gcloud compute firewall-rules create parse35-allow-iap-ssh \
-  --project=PROJECT_ID --network=default --direction=INGRESS \
-  --priority=900 --action=allow --rules=tcp:22 \
-  --source-ranges=35.235.240.0/20 --target-tags=parse35-iap-only
-gcloud compute firewall-rules create parse35-deny-other-ingress \
-  --project=PROJECT_ID --network=default --direction=INGRESS \
-  --priority=1000 --action=deny --rules=all \
-  --source-ranges=0.0.0.0/0 --target-tags=parse35-iap-only
-```
-
-The allow rule outranks the deny rule, which outranks the default network's
-broad SSH and RDP rules. The preflight validates both rules and their VPC.
-Audit any higher-priority project firewall policy before creating a VM. Keep
-the rules for future validation VMs, or remove them after the VM is deleted.
-
-The Deep Learning VM image family is resolved to an exact image name. The
-guest installs Docker from Ubuntu and NVIDIA Container Toolkit 1.20.3-1 from
-NVIDIA's signed repository. Staging is networked. PPL workers run with Docker
-networking disabled and Hugging Face offline flags. The boot disk is 200 GB.
-The guest checks that the NVIDIA driver supports CUDA 13, records setup output
-and attempt status, and writes bounded, redacted phase logs with structured
-summaries and failure classifications. The launcher fetches results after each
-stage and run, including failed attempts while the VM is reachable. Staging
-records hashes of the downloaded model files; a run rechecks them and the 60
-image hashes before loading checkpoint code.
-
-The image build uses CPU GitHub runners. After the reviewed validation branch
-is pushed, dispatch the existing workflow with `rebuild_runtime=true` and
-`cuda_architecture=12.0` for G4, or `8.0` for A100. Check its CPU inventory,
-test collection, provenance artifact, and runnable Linux/AMD64 digest. The
-workflow does not automatically rebuild the runtime on a branch push.
+The image build runs on GitHub CPU runners. Dispatch the workflow with
+`rebuild_runtime=true` and `cuda_architecture=12.0` for G4 or `8.0` for A100.
+Review the CPU inventory, test collection, provenance artifact, and runnable
+Linux/AMD64 digest before updating the ignored GCP lock.
 
 ```bash
 bash validation/nemotron_parse35/run-gcp.sh plan --project PROJECT_ID
 bash validation/nemotron_parse35/run-gcp.sh quota --project PROJECT_ID
-# Keep the reviewed gcp-runtime-image.json local; it is Git ignored.
-bash validation/nemotron_parse35/run-gcp.sh preflight --project PROJECT_ID
-# Only after fresh approval for billed GPU allocation:
-VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh create \
-  --project PROJECT_ID --region us-central1 --gpu-type rtx-pro-6000
-VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh stage \
-  --project PROJECT_ID
-VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh run \
-  --project PROJECT_ID --suite content-hw
-bash validation/nemotron_parse35/run-gcp.sh fetch --project PROJECT_ID
-bash validation/nemotron_parse35/run-gcp.sh delete --project PROJECT_ID
+# Use the actual operator public IPv4/32; never commit it.
+GCP_SSH_CIDR=OPERATOR_IPV4/32 \
+  bash validation/nemotron_parse35/run-gcp.sh preflight --project PROJECT_ID
+# Only after explicit approval for the billed GPU operation:
+GCP_SSH_CIDR=OPERATOR_IPV4/32 VLLM_GCP_GPU_APPROVED=1 \
+  bash validation/nemotron_parse35/run-gcp.sh execute \
+  --project PROJECT_ID --region us-central1 --gpu-type rtx-pro-6000 \
+  --suite reference-ppl
 ```
 
-Use the same region, zone, GPU type, and VM name for every command. `plan` and
-`preflight` and `quota` allocate no GPU. Preflight checks both GPU quotas,
-machine type, image, subnet, and the public firewall pair or private regional
-NAT. Confirm NAT subnet coverage for private mode and IAP IAM in the project
-before creation. The launcher rejects a runtime image whose
-source predates changes under `vllm/` or the committed generation test. The
-existing Modal image lock does **not** contain the later local `content_hw` fix.
-Rebuild and review the immutable GCP image and lock before treating a GCP run
-as validation of that fix. This runner covers PPL,
-reference PPL, and targeted captured-content parity; Modal remains the
-generation parity runner.
+The `content-hw` suite checks one captured 32-by-128 canvas with 17-by-65
+content against both normalization modes. It checks the canvas fingerprint,
+content dimensions, scored token count, first token, and prompt PPL. It does
+not replace the 60-case PPL suite or the Transformers reference.
+`reference-ppl` scores the same 60 cases with both vLLM modes and the pinned
+Transformers checkpoint. The committed LLM test supplies generation coverage.
+The GCP runner does not reproduce the separate Modal generation parity suite.
 
-Each stage or run writes `config.json`, bounded private phase logs,
-`summary.json`, a file digest manifest, and `rca.json` on failure. Runs also
-write worker JSON and `comparison.json` on success. The `serial` mode retrieves
-boot output for infrastructure RCA; keep phase logs and serial output private.
-Spot preemption stops the VM. Its boot disk retains results but keeps accruing
-charges until the VM is deleted. If the VM stops before automatic fetch, its
-results require a recovery plan; `start` requires renewed GPU approval. Results
-default outside the Git worktree. Do not upload local results or cloud account
-details to the public repository or workflow artifacts.
+Keep phase logs, serial output, cloud account details, and result files private.
+The guest records `config.json`, bounded redacted phase logs, `summary.json`,
+`rca.json` on failure, worker JSON, `comparison.json` on success, and a SHA-256
+artifact manifest. A CPU image build and dry-run launcher tests do not establish
+GPU compatibility or PPL parity.
 
 Configuration sources: [Google GPU machine types](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines),
 [GPU zones](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones),
@@ -245,5 +205,5 @@ Configuration sources: [Google GPU machine types](https://docs.cloud.google.com/
 [NVIDIA Container Toolkit installation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
 [Spot pricing](https://cloud.google.com/spot-vms/pricing),
 [GPU quotas](https://docs.cloud.google.com/compute/resource-usage),
-[IAP SSH firewall setup](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding),
+[VPC firewall rules](https://docs.cloud.google.com/firewall/docs/firewalls),
 and [external IP pricing](https://cloud.google.com/vpc/network-pricing).
