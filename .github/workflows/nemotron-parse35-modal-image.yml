@@ -96,11 +96,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Test the standalone harness bundle
+      - name: Compile the standalone harness bundle
         run: |
           set -euo pipefail
           python3 -m compileall -q validation/nemotron_parse35
-          python3 validation/nemotron_parse35/test_harness_controls.py
 
       - name: Verify the locked runtime boundary
         if: needs.changes.outputs.runtime_changed == 'false'

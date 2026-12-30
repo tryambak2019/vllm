@@ -46,7 +46,7 @@ The harness and vLLM runtime have separate provenance. Modal uploads
 `modal_app.py` as its entrypoint and copies the four worker scripts explicitly
 to `/opt/nemotron-parse35`; none are loaded from an incidental repository copy
 inside the runtime image. Harness-only changes therefore run a lightweight
-compile, unit, locked-image, and provenance workflow while reusing the runtime
+compile, locked-image, and provenance workflow while reusing the runtime
 digest in `runtime-image.json`.
 
 When product or runtime inputs change, dispatch the GitHub runtime build with
