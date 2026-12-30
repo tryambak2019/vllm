@@ -182,10 +182,13 @@ jobs:
           set -euo pipefail
           image="${IMAGE_NAME}@${RUNNABLE_DIGEST}"
           docker run --rm --entrypoint python3 "$image" -c '
-          import importlib.metadata, json, torch
+          import importlib.metadata, json, platform, torch
           print(json.dumps({
+              "architecture": platform.machine(),
               "cuda": torch.version.cuda,
+              "cuda_arches": torch.cuda.get_arch_list(),
               "datasets": importlib.metadata.version("datasets"),
+              "python": platform.python_version(),
               "pytest": importlib.metadata.version("pytest"),
               "torch": torch.__version__,
               "transformers": importlib.metadata.version("transformers"),
