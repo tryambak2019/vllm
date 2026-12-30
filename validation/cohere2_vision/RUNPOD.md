@@ -40,7 +40,7 @@ export RUNPOD_LOG_DIR=/absolute/persistent/path/to/runpod-logs
 export RUNPOD_MAX_SECONDS=28800
 export VLLM_RUNPOD_GPU_APPROVED=1
 export VLLM_PPL_REVIEWER_REQUESTED=1
-../../.venv/bin/python runpod_launcher.py ppl-full
+../../.venv/bin/python runpod_launcher.py ppl-smoke
 ```
 
 The approval flags represent a decision already given by the human; setting
@@ -50,6 +50,11 @@ reviewer-request flag. The launcher checks provenance, volume location, stock,
 and the one-GPU Secure Cloud/CUDA 13.2 request before creation. The worker
 checks one SM 10.3 B300, at least 250 GiB VRAM, Python 3.14, CUDA arithmetic,
 and `sm_103` in PyTorch's architecture list before running the shared scorer.
+`ppl-smoke` scores one image in both vLLM modes and Transformers. The existing
+PR test covers 60 images on the tiny checkpoint; a one-image production run
+answers the initial full-weight question but leaves production-image breadth
+unmeasured. If reviewers ask for more coverage, `ppl-full` resumes the same
+per-image score files and extends them to 60 images.
 
 The launcher writes Runpod container/system logs to `RUNPOD_LOG_DIR`. The
 worker writes `preflight.json` and `attempt.json` under `/validation/attempts`;
