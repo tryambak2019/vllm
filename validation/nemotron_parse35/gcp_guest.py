@@ -6,9 +6,12 @@ import argparse
 import hashlib
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -36,25 +39,134 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def offline_env() -> dict[str, str]:
+def worker_env(offline: bool = True) -> dict[str, str]:
     blocked = ("TOKEN", "SECRET", "PASSWORD", "AUTH", "API_KEY", "ACCESS_KEY")
     env = {
         key: value
         for key, value in os.environ.items()
         if not any(word in key.upper() for word in blocked)
     }
-    env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+    if offline:
+        env.update(
+            HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1"
+        )
+    else:
+        for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+            env.pop(key, None)
     return env
 
 
-def stage() -> None:
-    subprocess.run([sys.executable, str(HARNESS / "download_inputs.py")], check=True)
-    subprocess.run([sys.executable, str(HARNESS / "stage_inputs.py")], check=True)
-    verify_inputs()
+def new_attempt(mode: str, args: argparse.Namespace) -> Path:
+    directory = RESULTS / f"{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}-{mode}"
+    directory.mkdir(parents=True)
+    write_json(
+        directory / "config.json",
+        {
+            "mode": mode,
+            "image": args.image,
+            "runtime_source_commit": args.source_commit,
+            "harness_sha256": args.harness_sha256,
+            "suite": args.suite if mode == "run" else None,
+            "model_revision": REVISIONS["model"],
+            "dataset_revision": REVISIONS["dataset"],
+        },
+    )
+    return directory
+
+
+def finish_attempt(run_dir: Path) -> None:
+    write_json(
+        run_dir / "manifest.json",
+        {
+            path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
+            for path in run_dir.iterdir()
+            if path.is_file() and path.name != "manifest.json"
+        },
+    )
+    print(f"results: {run_dir}", flush=True)
+
+
+def record_failure(run_dir: Path, phase: str, error: Exception) -> None:
+    category = classify(error, run_dir, phase)
+    write_json(
+        run_dir / "summary.json",
+        {
+            "status": "error",
+            "phase": phase,
+            "classification": category,
+            "error_type": type(error).__name__,
+        },
+    )
+    write_json(
+        run_dir / "rca.json",
+        {
+            "phase": phase,
+            "classification": category,
+            "next_checks": [
+                "inspect private phase and preflight logs",
+                "inspect GPU inventory and free disk space",
+                "check VM serial output and Spot preemption state",
+            ],
+        },
+    )
+
+
+def model_file_digests() -> dict[str, str]:
+    files = {}
+    for path in sorted(MODEL.rglob("*")):
+        if path.is_dir():
+            continue
+        relative = path.relative_to(MODEL)
+        if relative.parts[0] == ".cache" or path.name in (
+            ".parse35-model.json",
+            ".parse35-files.json",
+        ):
+            continue
+        if not path.is_file() or not path.resolve().is_relative_to(MODEL.resolve()):
+            raise ValueError("model file path is invalid")
+        files[str(relative)] = digest(path)
+    if not files:
+        raise ValueError("model files are missing")
+    return files
+
+
+def stage(args: argparse.Namespace) -> None:
+    run_dir = new_attempt("stage", args)
+    phases = []
+    phase = "download"
+    try:
+        for phase, script in (
+            ("download", "download_inputs.py"),
+            ("prepare", "stage_inputs.py"),
+        ):
+            phases.append(
+                run_worker(
+                    phase,
+                    [sys.executable, str(HARNESS / script)],
+                    run_dir,
+                    offline=False,
+                )
+            )
+        phase = "model_manifest"
+        write_json(MODEL / ".parse35-files.json", model_file_digests())
+        phase = "verify_inputs"
+        cases_hash = verify_inputs()
+        write_json(
+            run_dir / "summary.json",
+            {"status": "pass", "cases_sha256": cases_hash, "phases": phases},
+        )
+    except Exception as error:
+        record_failure(run_dir, phase, error)
+        raise
+    finally:
+        finish_attempt(run_dir)
 
 
 def verify_inputs() -> str:
     model = json.loads((MODEL / ".parse35-model.json").read_text())
+    expected_files = json.loads((MODEL / ".parse35-files.json").read_text())
+    if expected_files != model_file_digests():
+        raise ValueError("model file digest mismatch")
     dataset = json.loads((DATASET / ".parse35-dataset.json").read_text())
     if model["revision"] != REVISIONS["model"]:
         raise ValueError("model revision mismatch")
@@ -97,34 +209,74 @@ def gpu_inventory(expected: str, expected_arch: str) -> dict:
     }
 
 
-def run_worker(name: str, command: list[str], run_dir: Path) -> None:
+def run_worker(
+    name: str, command: list[str], run_dir: Path, offline: bool = True
+) -> dict:
     import regex as re
 
     log = run_dir / f"{name}.log"
     started = time.monotonic()
-    with log.open("wb") as output:
+    with log.open("w+b", buffering=0) as output:
+        process = subprocess.Popen(
+            command,
+            env=worker_env(offline),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        assert process.stdout is not None
+        deadline = started + 40 * 60
+        timed_out = False
         try:
-            result = subprocess.run(
-                command,
-                env=offline_env(),
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                timeout=45 * 60,
-                check=False,
-            )
-            code = result.returncode
-        except subprocess.TimeoutExpired:
-            code = 124
+            while True:
+                remaining = deadline - time.monotonic()
+                if (
+                    remaining <= 0
+                    or not select.select([process.stdout], [], [], remaining)[0]
+                ):
+                    timed_out = True
+                    break
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                output.write(chunk)
+                if output.tell() > 2 * MAX_LOG_BYTES:
+                    output.seek(-MAX_LOG_BYTES, os.SEEK_END)
+                    tail = output.read()
+                    output.seek(0)
+                    output.write(tail)
+                    output.truncate()
+        except BaseException:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+        finally:
+            process.stdout.close()
+        if timed_out:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        code = 124 if timed_out else process.wait()
     raw = log.read_bytes()
     if len(raw) > MAX_LOG_BYTES:
         raw = raw[-MAX_LOG_BYTES:]
     redacted = re.sub(
         rb"(?i)(bearer|token|password|secret)[=: ]+[^\s]+", rb"\1=[REDACTED]", raw
     )
-    log.write_bytes(redacted)
+    log.write_bytes(redacted[-MAX_LOG_BYTES:])
     if code:
         raise RuntimeError(f"{name} failed with exit {code}; inspect private log")
-    print(f"{name}: {time.monotonic() - started:.1f}s", flush=True)
+    result = {
+        "phase": name,
+        "elapsed_seconds": round(time.monotonic() - started, 1),
+        "exit_code": code,
+        "timed_out": timed_out,
+        "log": log.name,
+    }
+    print(f"{name}: {result['elapsed_seconds']:.1f}s", flush=True)
+    return result
 
 
 def compare(run_dir: Path, names: list[str], captured: bool = False) -> dict:
@@ -172,6 +324,8 @@ def compare(run_dir: Path, names: list[str], captured: bool = False) -> dict:
 
 
 def classify(error: Exception, run_dir: Path, phase: str) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "offline_artifact_missing"
     log = run_dir / f"{phase}.log"
     diagnostic = str(error).lower()
     if log.exists():
@@ -185,10 +339,17 @@ def classify(error: Exception, run_dir: Path, phase: str) -> str:
         ("outgoing traffic has been disabled", "offline_artifact_missing"),
         ("unrecognized configuration", "checkpoint_loader_contract"),
         ("image digest mismatch", "staged_input_integrity"),
+        ("model file digest mismatch", "staged_input_integrity"),
+        ("model file path is invalid", "staged_input_integrity"),
+        ("revision mismatch", "staged_input_integrity"),
+        ("case manifest", "staged_input_integrity"),
         ("different cases or tokens", "staged_input_integrity"),
         ("captured canvas or content dimensions mismatch", "staged_input_integrity"),
         ("first-token mismatch", "output_parity_mismatch"),
         ("ppl difference exceeds", "numerical_mismatch"),
+        ("exactly one cuda device", "gpu_inventory_mismatch"),
+        ("gpu architecture mismatch", "gpu_inventory_mismatch"),
+        ("gpu memory below", "gpu_inventory_mismatch"),
     ):
         if marker in diagnostic:
             return category
@@ -196,27 +357,19 @@ def classify(error: Exception, run_dir: Path, phase: str) -> str:
 
 
 def run(args: argparse.Namespace) -> None:
-    cases_hash = verify_inputs()
-    inventory = gpu_inventory(args.gpu_name, args.cuda_arch)
-    run_dir = RESULTS / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    run_dir.mkdir(parents=True)
-    write_json(
-        run_dir / "config.json",
-        {
-            "image": args.image,
-            "runtime_source_commit": args.source_commit,
-            "harness_sha256": args.harness_sha256,
-            "model_revision": REVISIONS["model"],
-            "dataset_revision": REVISIONS["dataset"],
-            "cases_sha256": cases_hash,
-            "gpu": inventory,
-            "suite": args.suite,
-        },
-    )
+    run_dir = new_attempt("run", args)
+    phases = []
     names = ["off", "on"]
     if args.suite == "reference-ppl":
         names.insert(0, "reference")
+    phase = "verify_inputs"
     try:
+        cases_hash = verify_inputs()
+        phase = "gpu_inventory"
+        inventory = gpu_inventory(args.gpu_name, args.cuda_arch)
+        config = json.loads((run_dir / "config.json").read_text())
+        config.update(cases_sha256=cases_hash, gpu=inventory)
+        write_json(run_dir / "config.json", config)
         for name in names:
             phase = name
             worker = "hf_ppl_worker.py" if name == "reference" else "ppl_worker.py"
@@ -239,45 +392,16 @@ def run(args: argparse.Namespace) -> None:
                     command.append("--skip-first-text-token")
                 if args.suite == "content-hw":
                     command.append("--captured-content-hw")
-            run_worker(name, command, run_dir)
+            phases.append(run_worker(name, command, run_dir))
         phase = "comparison"
         comparison = compare(run_dir, names, captured=args.suite == "content-hw")
         write_json(run_dir / "comparison.json", comparison)
-        write_json(run_dir / "summary.json", comparison)
+        write_json(run_dir / "summary.json", {**comparison, "phases": phases})
     except Exception as error:
-        category = classify(error, run_dir, phase)
-        write_json(
-            run_dir / "summary.json",
-            {
-                "status": "error",
-                "phase": phase,
-                "classification": category,
-                "error_type": type(error).__name__,
-            },
-        )
-        write_json(
-            run_dir / "rca.json",
-            {
-                "phase": phase,
-                "classification": category,
-                "next_checks": [
-                    "inspect private worker log",
-                    "inspect nvidia-smi and free disk space",
-                    "check VM serial output and Spot preemption state",
-                ],
-            },
-        )
+        record_failure(run_dir, phase, error)
         raise
     finally:
-        write_json(
-            run_dir / "manifest.json",
-            {
-                path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
-                for path in run_dir.iterdir()
-                if path.is_file()
-            },
-        )
-        print(f"results: {run_dir}", flush=True)
+        finish_attempt(run_dir)
 
 
 def main() -> None:
@@ -292,7 +416,7 @@ def main() -> None:
     parser.add_argument("--source-commit", default="")
     parser.add_argument("--harness-sha256", default="")
     args = parser.parse_args()
-    stage() if args.mode == "stage" else run(args)
+    stage(args) if args.mode == "stage" else run(args)
 
 
 if __name__ == "__main__":

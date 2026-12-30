@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Materialize the pinned Parse 3.5 PPL inputs on Modal Volumes."""
+"""Materialize the pinned Parse 3.5 PPL inputs on staged storage."""
 
 import hashlib
 import json

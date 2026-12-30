@@ -69,6 +69,8 @@ jobs:
           set -euo pipefail
           if [[ "$REBUILD_RUNTIME" == true ]]; then
             changed=true
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            changed=false
           elif [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || \
                [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
             changed=true
@@ -153,7 +155,9 @@ jobs:
 
   build:
     needs: [changes, harness]
-    if: needs.changes.outputs.runtime_changed == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      needs.changes.outputs.runtime_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     permissions:
@@ -335,7 +339,9 @@ jobs:
             --collect-only -q \
             tests/models/multimodal/generation/test_nemotron_parse_35.py \
             > pytest-collection.txt
-          grep -F '1 test collected' pytest-collection.txt
+          grep -F 'test_model' pytest-collection.txt
+          grep -F 'test_captured_content_hw_matches_host_normalization' \
+            pytest-collection.txt
 
       - name: Record immutable provenance
         env:
@@ -343,8 +349,8 @@ jobs:
           RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
         run: |
           set -euo pipefail
-          harness_sha256="$(find validation/nemotron_parse35 -type f -print0 | \
-            sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f1)"
+          harness_sha256="$(git archive HEAD validation/nemotron_parse35 | \
+            sha256sum | cut -d ' ' -f1)"
           jq -n \
             --arg source_commit "$GITHUB_SHA" \
             --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \

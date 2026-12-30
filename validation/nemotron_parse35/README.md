@@ -49,8 +49,9 @@ inside the runtime image. Harness-only changes therefore run a lightweight
 compile, unit, locked-image, and provenance workflow while reusing the runtime
 digest in `runtime-image.json`.
 
-When product or runtime inputs change, the GitHub workflow pushes four
-independently recoverable targets:
+When product or runtime inputs change, dispatch the GitHub runtime build with
+the GPU architecture selected explicitly. It pushes four independently
+recoverable targets:
 
 1. dependency `base`;
 2. current-source `build` wheel;
@@ -150,8 +151,9 @@ for GCP. The GCP runner requires a separate `gcp-runtime-image.json` with
 commit), and `cuda_architecture` (`12.0` for G4 or `8.0` for A100). The
 workflow's `cuda_architecture` dispatch input builds an architecture-specific
 digest and records these fields in `image-provenance.json`. Copy the verified
-fields into the GCP lock after reviewing the build. The source commit must be
-an ancestor of this harness branch and include the PR fix being validated.
+fields into the local, ignored GCP lock after reviewing the build. The source
+commit must be an ancestor of this harness branch and include the PR fix being
+validated.
 The precompiled extension payload and device compatibility still require a
 live GPU smoke check; a successful CPU image build alone cannot prove them.
 
@@ -184,11 +186,23 @@ The Deep Learning VM image family is resolved to an exact image name. The
 guest installs Docker from Ubuntu and NVIDIA Container Toolkit 1.20.3-1 from
 NVIDIA's signed repository. Staging is networked. PPL workers run with Docker
 networking disabled and Hugging Face offline flags. The boot disk is 200 GB.
+The guest checks that the NVIDIA driver supports CUDA 13, records setup output
+and attempt status, and writes bounded, redacted phase logs with structured
+summaries and failure classifications. The launcher fetches results after each
+stage and run, including failed attempts while the VM is reachable. Staging
+records hashes of the downloaded model files; a run rechecks them and the 60
+image hashes before loading checkpoint code.
+
+The image build uses CPU GitHub runners. After the reviewed validation branch
+is pushed, dispatch the existing workflow with `rebuild_runtime=true` and
+`cuda_architecture=12.0` for G4, or `8.0` for A100. Check its CPU inventory,
+test collection, provenance artifact, and runnable Linux/AMD64 digest. The
+workflow does not automatically rebuild the runtime on a branch push.
 
 ```bash
 bash validation/nemotron_parse35/run-gcp.sh plan --project PROJECT_ID
 bash validation/nemotron_parse35/run-gcp.sh quota --project PROJECT_ID
-# Commit a reviewed gcp-runtime-image.json from the matching workflow artifact.
+# Keep the reviewed gcp-runtime-image.json local; it is Git ignored.
 bash validation/nemotron_parse35/run-gcp.sh preflight --project PROJECT_ID
 # Only after fresh approval for billed GPU allocation:
 VLLM_GCP_GPU_APPROVED=1 bash validation/nemotron_parse35/run-gcp.sh create \
@@ -207,19 +221,21 @@ machine type, image, subnet, and the public firewall pair or private regional
 NAT. Confirm NAT subnet coverage for private mode and IAP IAM in the project
 before creation. The launcher rejects a runtime image whose
 source predates changes under `vllm/` or the committed generation test. The
-existing Modal image lock does **not** contain the later local `content_hw` fix
-in the upstream PR worktree. Rebuild and review the immutable GCP image and lock
-before treating a GCP run as validation of that fix. This runner covers PPL,
+existing Modal image lock does **not** contain the later local `content_hw` fix.
+Rebuild and review the immutable GCP image and lock before treating a GCP run
+as validation of that fix. This runner covers PPL,
 reference PPL, and targeted captured-content parity; Modal remains the
 generation parity runner.
 
-Each run writes `config.json`, worker JSON, bounded private logs,
-`comparison.json`, `summary.json`, a file digest manifest, and `rca.json` on
-failure. The `serial` mode retrieves boot output for infrastructure RCA; keep
-worker logs and serial output private. Spot preemption stops the VM. Its boot
-disk retains results but keeps accruing charges until the VM is deleted. Use
-`start` with renewed GPU approval if the VM stops before results are fetched.
-Results default outside the Git worktree.
+Each stage or run writes `config.json`, bounded private phase logs,
+`summary.json`, a file digest manifest, and `rca.json` on failure. Runs also
+write worker JSON and `comparison.json` on success. The `serial` mode retrieves
+boot output for infrastructure RCA; keep phase logs and serial output private.
+Spot preemption stops the VM. Its boot disk retains results but keeps accruing
+charges until the VM is deleted. If the VM stops before automatic fetch, its
+results require a recovery plan; `start` requires renewed GPU approval. Results
+default outside the Git worktree. Do not upload local results or cloud account
+details to the public repository or workflow artifacts.
 
 Configuration sources: [Google GPU machine types](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines),
 [GPU zones](https://docs.cloud.google.com/compute/docs/regions-zones/gpu-regions-zones),

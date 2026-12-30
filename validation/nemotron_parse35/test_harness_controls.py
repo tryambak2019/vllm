@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import argparse
 import ast
+import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import gcp_guest
 import ppl_worker
@@ -166,6 +171,65 @@ class HarnessControlsTest(unittest.TestCase):
                 gcp_guest.classify(RuntimeError("worker failed"), run_dir, "off"),
                 "gpu_oom",
             )
+
+    def test_gcp_phase_log_keeps_bounded_failure_tail_and_redacts_tokens(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            script = (
+                "import os, sys\n"
+                "for _ in range(321): os.write(1, b'x' * 131072)\n"
+                "os.write(1, b'\\nTOKEN=synthetic CUDA out of memory\\n')\n"
+                "sys.exit(1)\n"
+            )
+            with self.assertRaisesRegex(RuntimeError, "exit 1"):
+                gcp_guest.run_worker("off", [sys.executable, "-c", script], run_dir)
+            log = (run_dir / "off.log").read_bytes()
+            self.assertLessEqual(len(log), gcp_guest.MAX_LOG_BYTES)
+            self.assertIn(b"CUDA out of memory", log)
+            self.assertNotIn(b"synthetic", log)
+            self.assertEqual(
+                gcp_guest.classify(RuntimeError("worker failed"), run_dir, "off"),
+                "gpu_oom",
+            )
+
+    def test_gcp_missing_inputs_leave_private_rca_before_gpu_use(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "results"
+            args = argparse.Namespace(
+                image="example@sha256:" + "a" * 64,
+                source_commit="b" * 40,
+                harness_sha256="c" * 64,
+                suite="ppl",
+            )
+            with (
+                patch.object(gcp_guest, "RESULTS", output),
+                patch.object(gcp_guest, "MODEL", Path(temporary) / "missing"),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(FileNotFoundError),
+            ):
+                gcp_guest.run(args)
+            attempt = next(output.iterdir())
+            summary = json.loads((attempt / "summary.json").read_text())
+            self.assertEqual(summary["phase"], "verify_inputs")
+            self.assertEqual(summary["classification"], "offline_artifact_missing")
+            self.assertTrue((attempt / "rca.json").exists())
+            self.assertTrue((attempt / "manifest.json").exists())
+
+    def test_gcp_model_manifest_detects_changes_and_escaped_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            model = Path(temporary) / "model"
+            model.mkdir()
+            code = model / "modeling_parse.py"
+            code.write_text("original")
+            with patch.object(gcp_guest, "MODEL", model):
+                original = gcp_guest.model_file_digests()
+                code.write_text("changed")
+                self.assertNotEqual(original, gcp_guest.model_file_digests())
+                escaped = Path(temporary) / "outside.py"
+                escaped.write_text("outside")
+                (model / "escaped.py").symlink_to(escaped)
+                with self.assertRaisesRegex(ValueError, "path is invalid"):
+                    gcp_guest.model_file_digests()
 
     def test_run_seed_does_not_claim_an_outcome(self):
         tree = ast.parse(MODAL_APP.read_text(), filename=str(MODAL_APP))

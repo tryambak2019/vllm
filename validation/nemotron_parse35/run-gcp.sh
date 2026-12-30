@@ -87,7 +87,7 @@ if [[ -f $lock && -z $image && -z $source_commit && -z $image_arch ]]; then
   source_commit=$(jq -er '.source_commit' "$lock")
   image_arch=$(jq -er '.cuda_architecture' "$lock")
 fi
-harness_hash=$(tar -C "$root" -cf - gcp_guest.py gcp_vm.sh ppl_worker.py \
+harness_hash=$(tar -C "$root" -cf - run-gcp.sh gcp_guest.py gcp_vm.sh ppl_worker.py \
   hf_ppl_worker.py stage_inputs.py download_inputs.py | shasum -a 256 | cut -d' ' -f1)
 
 approval() {
@@ -114,9 +114,21 @@ runtime_source() {
     fail 'uncommitted runtime changes require a new immutable image'
   git -C "$worktree" diff --cached --quiet -- vllm tests/models/multimodal/generation/ ||
     fail 'staged runtime changes require a new immutable image'
+  git -C "$worktree" diff --quiet -- validation/nemotron_parse35/ ||
+    fail 'uncommitted GCP harness changes require review'
+  git -C "$worktree" diff --cached --quiet -- validation/nemotron_parse35/ ||
+    fail 'staged GCP harness changes require review'
 }
 
 remote() { gcloud compute ssh "${ssh_args[@]}" --command="$1"; }
+
+fetch_results() {
+  local destination
+  destination=${GCP_RESULTS_DIR:-"$(git -C "$root" rev-parse --show-toplevel)/../gcp-parse35-results"}
+  mkdir -p "$destination"
+  gcloud compute scp --recurse "$instance:~/parse35-results/." "$destination" \
+    --zone="$zone" --tunnel-through-iap "${gcloud_args[@]}"
+}
 
 check_quotas() {
   local global_json global_limit global_usage regional_limit
@@ -226,19 +238,24 @@ case $mode in
     ;;
   stage|run)
     approval; runtime_source
+    for attempt in {1..20}; do
+      if remote true >/dev/null 2>&1; then break; fi
+      ((attempt < 20)) || fail 'SSH did not become ready; inspect VM serial output'
+      sleep 15
+    done
     remote 'mkdir -p ~/nemotron-parse35'
     gcloud compute scp "$root/gcp_guest.py" "$root/gcp_vm.sh" \
       "$root/ppl_worker.py" "$root/hf_ppl_worker.py" \
       "$root/stage_inputs.py" "$root/download_inputs.py" \
       "$instance:~/nemotron-parse35/" \
       --zone="$zone" --tunnel-through-iap "${gcloud_args[@]}"
-    remote "bash ~/nemotron-parse35/gcp_vm.sh $mode '$image' '$source_commit' '$harness_hash' '$gpu_name' '$suite' '$required_arch'"
+    status=0
+    remote "bash ~/nemotron-parse35/gcp_vm.sh $mode '$image' '$source_commit' '$harness_hash' '$gpu_name' '$suite' '$required_arch'" || status=$?
+    fetch_results || { printf 'Results fetch failed; inspect VM state and serial output.\n' >&2; status=1; }
+    exit "$status"
     ;;
   fetch)
-    destination=${GCP_RESULTS_DIR:-"$(git -C "$root" rev-parse --show-toplevel)/../gcp-parse35-results"}
-    mkdir -p "$destination"
-    gcloud compute scp --recurse "$instance:~/parse35-results/." "$destination" \
-      --zone="$zone" --tunnel-through-iap "${gcloud_args[@]}"
+    fetch_results
     ;;
   serial)
     gcloud compute instances get-serial-port-output "${vm_args[@]}" --port=1
