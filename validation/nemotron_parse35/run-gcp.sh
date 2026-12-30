@@ -20,7 +20,7 @@ usage() {
   cat <<'EOF'
 Usage: run-gcp.sh MODE --project PROJECT [OPTIONS]
 
-Modes: plan, preflight, create, start, stage, run, fetch, serial, delete
+Modes: plan, quota, preflight, create, start, stage, run, fetch, serial, delete
 Options:
   --region REGION              default us-central1
   --zone ZONE                  default REGION-b (verify availability)
@@ -55,10 +55,12 @@ done
 case $gpu_type in
   rtx-pro-6000)
     machine=g4-standard-48; disk=hyperdisk-balanced
-    gpu_name='RTX PRO 6000'; required_arch=12.0 ;;
+    gpu_name='RTX PRO 6000'; required_arch=12.0
+    quota_id=PREEMPTIBLE-NVIDIA-RTX-PRO-6000-GPUS-per-project-region ;;
   a100-80gb)
     machine=a2-ultragpu-1g; disk=pd-balanced
-    gpu_name=A100; required_arch=8.0 ;;
+    gpu_name=A100; required_arch=8.0
+    quota_id=PREEMPTIBLE-NVIDIA-A100-80GB-GPUS-per-project-region ;;
   *) fail 'gpu type must be rtx-pro-6000 or a100-80gb' ;;
 esac
 if [[ -z $zone ]]; then
@@ -116,8 +118,28 @@ runtime_source() {
 
 remote() { gcloud compute ssh "${ssh_args[@]}" --command="$1"; }
 
+check_quotas() {
+  local global_json global_limit global_usage regional_limit
+  global_json=$(gcloud compute project-info describe "${gcloud_args[@]}" \
+    --format=json) || fail 'could not read global GPU quota'
+  global_limit=$(jq -er '([.quotas[] | select(.metric == "GPUS_ALL_REGIONS")][0].limit // empty) | floor' \
+    <<< "$global_json") || fail 'GPUS_ALL_REGIONS quota is unavailable'
+  global_usage=$(jq -er '([.quotas[] | select(.metric == "GPUS_ALL_REGIONS")][0].usage // empty) | floor' \
+    <<< "$global_json") || fail 'GPUS_ALL_REGIONS usage is unavailable'
+  regional_limit=$(gcloud quotas info describe "$quota_id" \
+    --service=compute.googleapis.com "${gcloud_args[@]}" --format=json | \
+    jq -er --arg region "$region" \
+      '([.dimensionsInfos[]? | select(.dimensions.region == $region) | .details.value][0] // "0") | tonumber | floor') || \
+    fail 'could not read regional Spot GPU quota'
+  printf 'required_gpus=1 regional_spot_quota=%s regional_limit=%s global_limit=%s global_usage=%s\n' \
+    "$quota_id" "$regional_limit" "$global_limit" "$global_usage"
+  ((regional_limit >= 1)) || fail "regional Spot $gpu_type quota is below 1 in $region"
+  ((global_limit - global_usage >= 1)) || \
+    fail 'GPUS_ALL_REGIONS has fewer than 1 available GPU'
+}
+
 check_infrastructure() {
-    local quota routers router nat_count count network firewall
+    local routers router nat_count count network firewall
     gcloud compute machine-types describe "$machine" --zone="$zone" \
       "${gcloud_args[@]}" --format='value(name)' >/dev/null
     exact_image=$(gcloud compute images describe-from-family "$image_family" \
@@ -127,9 +149,6 @@ check_infrastructure() {
     network=$(gcloud compute networks subnets describe "$subnet" \
       --region="$region" "${gcloud_args[@]}" --format='value(network)')
     [[ -n $network ]] || fail 'subnet network not found'
-    quota=$(gcloud compute project-info describe "${gcloud_args[@]}" \
-      --format=json | jq -r '([.quotas[] | select(.metric == "GPUS_ALL_REGIONS")][0].limit // 0) | if . > 0 then . else 0 end')
-    printf 'global_gpu_quota=%s\n' "$quota"
     if [[ $network_mode == private ]]; then
       routers=$(gcloud compute routers list "${gcloud_args[@]}" --format=json | \
         jq -r --arg region "$region" \
@@ -161,7 +180,6 @@ check_infrastructure() {
         and any(.denied[]; .IPProtocol == "all")
       ' <<< "$firewall" >/dev/null || fail 'non-IAP ingress is not blocked'
     fi
-    [[ $quota != 0 ]] || fail 'global GPU quota is zero; request quota before allocation'
 }
 
 case $mode in
@@ -172,15 +190,18 @@ case $mode in
       "$network_mode"
     printf 'required_cuda_arch=%s runtime=%s source=%s\n' \
       "$required_arch" "${image:-UNCONFIGURED}" "${source_commit:-UNCONFIGURED}"
-    printf 'Required: Spot GPU quota; public needs IAP firewall, private needs NAT\n'
+    printf 'Required: 1 regional Spot GPU and 1 available global GPU; public needs IAP firewall, private needs NAT\n'
+    ;;
+  quota)
+    check_quotas
     ;;
   preflight)
-    check_infrastructure
+    check_quotas; check_infrastructure
     runtime_source
     printf 'Check Spot quota, NAT subnet coverage, IAP IAM/firewall, and live price.\n'
     ;;
   create)
-    approval; check_infrastructure; runtime_source
+    approval; check_quotas; check_infrastructure; runtime_source
     extra_create=()
     if [[ $network_mode == private ]]; then
       extra_create+=(--no-address)
@@ -200,7 +221,7 @@ case $mode in
       "${extra_create[@]}"
     ;;
   start)
-    approval
+    approval; check_quotas
     gcloud compute instances start "${vm_args[@]}"
     ;;
   stage|run)

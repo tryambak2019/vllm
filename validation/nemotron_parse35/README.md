@@ -136,6 +136,14 @@ discard enabled with a 45-minute stop limit. Both runs check for one CUDA
 device and at least 44 GiB of device memory.
 The A100 default zone in `us-central1` is `us-central1-c`.
 
+The read-only `quota` mode checks the selected GPU's regional Spot quota and
+available `GPUS_ALL_REGIONS` quota before image or firewall setup. This runner
+requires one GPU in each scope; a regional limit of one does not permit a VM
+while the global limit is zero or already fully used. `preflight` and `create`
+apply the same gate. A quota pass does not guarantee Spot capacity. For this
+one-GPU workload, staging stays on the GPU VM under its 45-minute run limit;
+the four-GPU Cohere harness's separate CPU staging disk is not required here.
+
 The Modal `runtime-image.json` records CUDA architecture 8.9 and is rejected
 for GCP. The GCP runner requires a separate `gcp-runtime-image.json` with
 `image` (immutable `@sha256` reference), `source_commit` (full 40-character
@@ -179,6 +187,7 @@ networking disabled and Hugging Face offline flags. The boot disk is 200 GB.
 
 ```bash
 bash validation/nemotron_parse35/run-gcp.sh plan --project PROJECT_ID
+bash validation/nemotron_parse35/run-gcp.sh quota --project PROJECT_ID
 # Commit a reviewed gcp-runtime-image.json from the matching workflow artifact.
 bash validation/nemotron_parse35/run-gcp.sh preflight --project PROJECT_ID
 # Only after fresh approval for billed GPU allocation:
@@ -193,10 +202,10 @@ bash validation/nemotron_parse35/run-gcp.sh delete --project PROJECT_ID
 ```
 
 Use the same region, zone, GPU type, and VM name for every command. `plan` and
-`preflight` allocate no GPU. Preflight checks machine type, image, subnet,
-global GPU quota, and the public firewall pair or private regional NAT. Confirm
-the separate Spot quota, NAT subnet coverage for private mode, and IAP IAM in
-the project before creation. The launcher rejects a runtime image whose
+`preflight` and `quota` allocate no GPU. Preflight checks both GPU quotas,
+machine type, image, subnet, and the public firewall pair or private regional
+NAT. Confirm NAT subnet coverage for private mode and IAP IAM in the project
+before creation. The launcher rejects a runtime image whose
 source predates changes under `vllm/` or the committed generation test. The
 existing Modal image lock does **not** contain the later local `content_hw` fix
 in the upstream PR worktree. Rebuild and review the immutable GCP image and lock
@@ -219,5 +228,6 @@ Configuration sources: [Google GPU machine types](https://docs.cloud.google.com/
 [Deep Learning VM images](https://docs.cloud.google.com/deep-learning-vm/docs/images),
 [NVIDIA Container Toolkit installation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
 [Spot pricing](https://cloud.google.com/spot-vms/pricing),
+[GPU quotas](https://docs.cloud.google.com/compute/resource-usage),
 [IAP SSH firewall setup](https://docs.cloud.google.com/iap/docs/using-tcp-forwarding),
 and [external IP pricing](https://cloud.google.com/vpc/network-pricing).
