@@ -53,9 +53,10 @@ reviewer-request flag. The launcher checks provenance, volume location, stock,
 and the one-GPU Secure Cloud/CUDA 13.2 request before creation. The worker
 checks one SM 10.3 B300, at least 250 GiB VRAM, Python 3.14, CUDA arithmetic,
 and B300-compatible `sm_100` or `sm_103` code in PyTorch before running
-the shared scorer. `ppl-full` scores all 60 images in both vLLM modes and
-Transformers, saving each image's score for resumption. `ppl-smoke` is the
-one-image diagnostic mode.
+the shared scorer. `ppl-full` first scores one image in both vLLM modes and
+Transformers. If that passes, it resumes the same score files to cover all 60
+images in the same Pod. Each image's score is saved for resumption.
+`ppl-smoke` runs only the one-image diagnostic.
 
 The launcher writes Runpod container/system logs to `RUNPOD_LOG_DIR`. The
 worker writes `preflight.json` and `attempt.json` under `/validation/attempts`;

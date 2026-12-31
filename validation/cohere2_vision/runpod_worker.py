@@ -85,8 +85,7 @@ def main(mode: str) -> int:
         record["preflight"] = preflight()
         write_json(attempt / "preflight.json", record["preflight"])
         print(json.dumps(record["preflight"]), flush=True)
-        record["result"] = validate(
-            mode,
+        arguments = (
             ROOT / "hf",
             ROOT / "results",
             os.environ["VLLM_IMAGE"],
@@ -95,6 +94,9 @@ def main(mode: str) -> int:
             250,
             1,
         )
+        if mode == "ppl-full":
+            record["smoke"] = validate("ppl-smoke", *arguments)
+        record["result"] = validate(mode, *arguments)
         record["returncode"] = 0
     except BaseException:
         record["returncode"] = 1
