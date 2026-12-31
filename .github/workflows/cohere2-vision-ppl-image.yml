@@ -1,0 +1,215 @@
+name: Build Cohere2 Vision PPL image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - issue-72871-cohere2-vision-b300-validation
+    paths:
+      - .github/workflows/cohere2-vision-ppl-image.yml
+      - validation/cohere2_vision/Dockerfile.ppl
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cohere2-vision-ppl-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision
+  PRODUCT_COMMIT: 1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb
+  MODEL_REVISION: e1016a8105950a626e7dd91b0a3030f7ae522411
+  DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out validation harness
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out product commit
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ env.PRODUCT_COMMIT }}
+          path: product
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify product commit
+        working-directory: product
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build pinned vLLM runtime
+        id: runtime
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: product
+          file: product/docker/Dockerfile
+          target: vllm-base
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-b300-ppl-runtime-${{ env.PRODUCT_COMMIT }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=10.3
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk
+        run: docker buildx prune --all --force
+
+      - name: Build and push PPL image
+        id: build
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: validation/cohere2_vision
+          file: validation/cohere2_vision/Dockerfile.ppl
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:ppl-b300-${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            BASE_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.runtime.outputs.digest }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve runnable Linux AMD64 digest
+        id: digest
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}@${INDEX_DIGEST}" --raw)"
+          runnable_digest="$(jq -r '
+            if has("manifests") then
+              [.manifests[]
+                | select(.platform.os == "linux")
+                | select(.platform.architecture == "amd64")
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest][0] // empty
+            else empty end
+          ' <<<"${manifest}")"
+          if [[ -z "$runnable_digest" ]]; then
+            runnable_digest="$INDEX_DIGEST"
+          fi
+          [[ "$runnable_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "runnable_digest=$runnable_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify CPU-visible PPL imports and runtime inventory
+        env:
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}@${RUNNABLE_DIGEST}"
+          docker run --rm --entrypoint python3 "$image" -c '
+          import importlib.metadata as metadata
+          import json
+          import platform
+          import torch
+          record = {
+              "architecture": platform.machine(),
+              "python": platform.python_version(),
+              "torch": torch.__version__,
+              "cuda": torch.version.cuda,
+              "cuda_arches": torch.cuda.get_arch_list(),
+              "transformers": metadata.version("transformers"),
+              "vllm": metadata.version("vllm"),
+              "datasets": metadata.version("datasets"),
+              "accelerate": metadata.version("accelerate"),
+          }
+          assert record["architecture"] == "x86_64"
+          assert record["python"].startswith("3.14.")
+          assert record["cuda"].startswith("13.2")
+          assert "sm_103" in record["cuda_arches"]
+          assert record["datasets"] == "5.2.0"
+          assert record["accelerate"] == "1.13.0"
+          print(json.dumps(record, sort_keys=True))
+          ' > runtime-inventory.json
+          docker run --rm \
+            --mount "type=bind,src=${PWD}/validation/cohere2_vision,dst=/validation,readonly" \
+            --workdir /validation --entrypoint python3 "$image" -c '
+          from production_ppl import inputs, score_hf, score_vllm
+          from production_stage import stage
+          from vllm.model_executor.models.cohere2_vision import Cohere2VisionForConditionalGeneration
+          print(Cohere2VisionForConditionalGeneration.__name__)
+          ' > cpu-imports.txt
+
+      - name: Record immutable provenance
+        env:
+          INDEX_DIGEST: ${{ steps.build.outputs.digest }}
+          RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg product_commit "$PRODUCT_COMMIT" \
+            --arg harness_commit "$GITHUB_SHA" \
+            --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
+            --arg index_digest "$INDEX_DIGEST" \
+            --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg model_revision "$MODEL_REVISION" \
+            --arg dataset_revision "$DATASET_REVISION" \
+            --arg dockerfile_sha256 "$(sha256sum product/docker/Dockerfile | cut -d ' ' -f1)" \
+            --arg ppl_dockerfile_sha256 "$(sha256sum validation/cohere2_vision/Dockerfile.ppl | cut -d ' ' -f1)" \
+            --arg scorer_sha256 "$(sha256sum validation/cohere2_vision/production_ppl.py | cut -d ' ' -f1)" \
+            --arg stage_sha256 "$(sha256sum validation/cohere2_vision/production_stage.py | cut -d ' ' -f1)" \
+            --arg worker_sha256 "$(sha256sum validation/cohere2_vision/runpod_worker.py | cut -d ' ' -f1)" \
+            --arg workflow_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --slurpfile runtime runtime-inventory.json \
+            '{
+              schema_version: 1,
+              purpose: "cohere2-vision-ppl",
+              product_commit: $product_commit,
+              harness_commit: $harness_commit,
+              image: $image,
+              image_index_digest: $index_digest,
+              runnable_amd64_digest: $runnable_digest,
+              cuda_architecture: "10.3",
+              model_revision: $model_revision,
+              dataset_revision: $dataset_revision,
+              dockerfile_sha256: $dockerfile_sha256,
+              ppl_dockerfile_sha256: $ppl_dockerfile_sha256,
+              scorer_sha256: $scorer_sha256,
+              stage_sha256: $stage_sha256,
+              worker_sha256: $worker_sha256,
+              workflow_url: $workflow_url,
+              runtime: $runtime[0]
+            }' > image-provenance.json
+          printf '### Cohere2 Vision PPL image\n\n`%s@%s`\n' \
+            "$IMAGE_NAME" "$RUNNABLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload image provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cohere2-vision-ppl-image-${{ github.sha }}
+          path: |
+            image-provenance.json
+            runtime-inventory.json
+            cpu-imports.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,9 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+RUN set -eu; \
+    python3 -c 'import importlib.metadata as m; print(*(m.version(x) for x in ("torch", "transformers", "vllm")))' > /tmp/core-before; \
+    uv pip install --system 'accelerate==1.13.0' 'datasets==5.2.0'; \
+    python3 -c 'import importlib.metadata as m; print(*(m.version(x) for x in ("torch", "transformers", "vllm")))' > /tmp/core-after; \
+    cmp /tmp/core-before /tmp/core-after; \
+    rm /tmp/core-before /tmp/core-after

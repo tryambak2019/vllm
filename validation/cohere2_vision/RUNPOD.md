@@ -1,11 +1,13 @@
 # Cohere2 Vision validation on Runpod
 
-The image workflow builds the `test` target from product commit
-`1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb`. Download its
-`image-provenance.json` artifact and use the `image` field, which is the
-immutable Linux AMD64 digest. The workflow's `runtime` field records Python,
-PyTorch, CUDA, Transformers, vLLM, and PyTorch CUDA architectures. A prior
-B300 image built from other revisions does not satisfy this provenance check.
+The PPL image workflow builds the `vllm-base` target from product commit
+`1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb`, then adds the pinned
+`datasets` and `accelerate` versions. The broader `test` image workflow runs
+independently. Download the PPL workflow's `image-provenance.json` artifact
+and use its `image` field, which is the immutable Linux AMD64 digest. Its
+`runtime` field records Python, PyTorch, CUDA, Transformers, vLLM, and PyTorch
+CUDA architectures. A prior B300 image built from other revisions does not
+satisfy this provenance check.
 
 ## Before any Pod
 
