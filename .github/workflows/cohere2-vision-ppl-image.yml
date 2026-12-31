@@ -163,6 +163,7 @@ jobs:
             --workdir /validation --entrypoint python3 "$image" -c '
           from production_ppl import inputs, score_hf, score_vllm
           from production_stage import stage
+          from runpod_worker import preflight
           from vllm.model_executor.models.cohere2_vision import Cohere2VisionForConditionalGeneration
           print(Cohere2VisionForConditionalGeneration.__name__)
           ' > cpu-imports.txt
