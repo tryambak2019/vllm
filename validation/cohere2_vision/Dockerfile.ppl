@@ -1,9 +1,21 @@
+# syntax=docker/dockerfile:1.27@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 ARG BASE_IMAGE
+ARG WHEEL_IMAGE
+FROM ${WHEEL_IMAGE} AS wheel
 FROM ${BASE_IMAGE}
 
-RUN set -eu; \
+RUN --mount=type=bind,from=wheel,source=/workspace/dist,target=/tmp/vllm-dist,ro \
+    --mount=type=bind,from=wheel,source=/workspace/tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh,ro \
+    set -eu; \
+    sed 's#dist/#vllm-dist/#' /tmp/vllm-dist/wheel.sha256 > /tmp/wheel.sha256; \
+    test -s /tmp/wheel.sha256; \
+    (cd /tmp && sha256sum -c wheel.sha256); \
+    set -- /tmp/vllm-dist/*.whl; \
+    test "$#" -eq 1 && test -f "$1"; \
+    /tmp/uv_install_cuda.sh 0 13.2.1 https://download.pytorch.org/whl \
+        "$1"; \
     python3 -c 'import importlib.metadata as m; print(*(m.version(x) for x in ("torch", "transformers", "vllm")))' > /tmp/core-before; \
     uv pip install --system 'accelerate==1.13.0' 'datasets==5.2.0'; \
     python3 -c 'import importlib.metadata as m; print(*(m.version(x) for x in ("torch", "transformers", "vllm")))' > /tmp/core-after; \
     cmp /tmp/core-before /tmp/core-after; \
-    rm /tmp/core-before /tmp/core-after
+    rm /tmp/core-before /tmp/core-after /tmp/wheel.sha256

@@ -58,24 +58,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Build pinned vLLM runtime
+      - name: Resolve pinned vLLM wheel
+        id: wheel
+        run: |
+          set -euo pipefail
+          tag="${IMAGE_NAME}:stage-b300-wheel-${PRODUCT_COMMIT}"
+          digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Build pinned runtime dependencies
         id: runtime
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: product
           file: product/docker/Dockerfile
-          target: vllm-base
+          target: vllm-runtime-base
           platforms: linux/amd64
           push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-b300-ppl-runtime-${{ env.PRODUCT_COMMIT }}
+          tags: ${{ env.IMAGE_NAME }}:stage-b300-ppl-runtime-base-${{ env.PRODUCT_COMMIT }}
           cache-from: |
             type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime,mode=max,image-manifest=true,oci-mediatypes=true
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime-base
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime-base,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
-            VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=10.3
             max_jobs=4
           provenance: false
 
@@ -95,6 +101,7 @@ jobs:
           cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl,mode=max,image-manifest=true,oci-mediatypes=true
           build-args: |
             BASE_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.runtime.outputs.digest }}
+            WHEEL_IMAGE=${{ env.IMAGE_NAME }}@${{ steps.wheel.outputs.digest }}
           provenance: mode=max
           sbom: true
 
@@ -164,6 +171,8 @@ jobs:
         env:
           INDEX_DIGEST: ${{ steps.build.outputs.digest }}
           RUNNABLE_DIGEST: ${{ steps.digest.outputs.runnable_digest }}
+          RUNTIME_BASE_DIGEST: ${{ steps.runtime.outputs.digest }}
+          WHEEL_DIGEST: ${{ steps.wheel.outputs.digest }}
         run: |
           set -euo pipefail
           jq -n \
@@ -172,6 +181,8 @@ jobs:
             --arg image "${IMAGE_NAME}@${RUNNABLE_DIGEST}" \
             --arg index_digest "$INDEX_DIGEST" \
             --arg runnable_digest "$RUNNABLE_DIGEST" \
+            --arg runtime_base_digest "$RUNTIME_BASE_DIGEST" \
+            --arg wheel_digest "$WHEEL_DIGEST" \
             --arg model_revision "$MODEL_REVISION" \
             --arg dataset_revision "$DATASET_REVISION" \
             --arg dockerfile_sha256 "$(sha256sum product/docker/Dockerfile | cut -d ' ' -f1)" \
@@ -189,6 +200,8 @@ jobs:
               image: $image,
               image_index_digest: $index_digest,
               runnable_amd64_digest: $runnable_digest,
+              runtime_base_digest: $runtime_base_digest,
+              wheel_digest: $wheel_digest,
               cuda_architecture: "10.3",
               model_revision: $model_revision,
               dataset_revision: $dataset_revision,
