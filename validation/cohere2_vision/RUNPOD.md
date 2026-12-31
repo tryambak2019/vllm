@@ -1,7 +1,7 @@
 # Cohere2 Vision validation on Runpod
 
-The PPL image workflow builds the `build` wheel and `vllm-runtime-base`
-targets from product commit
+The PPL image workflow assembles the pinned `build` wheel and
+`vllm-runtime-base` images from GHCR for product commit
 `8429f9228452e1f81145ee1255bf47083503ef37`, then adds the pinned
 `datasets` and `accelerate` versions. The broader `test` image workflow runs
 independently. Download the PPL workflow's `image-provenance.json` artifact

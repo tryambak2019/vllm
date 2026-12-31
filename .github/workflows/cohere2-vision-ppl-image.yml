@@ -58,49 +58,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Build pinned vLLM wheel
+      - name: Resolve pinned vLLM wheel
         id: wheel
-        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
-        with:
-          context: product
-          file: product/docker/Dockerfile
-          target: build
-          platforms: linux/amd64
-          push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-b300-wheel-${{ env.PRODUCT_COMMIT }}
-          cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel,mode=max,image-manifest=true,oci-mediatypes=true
-          build-args: |
-            VLLM_MAIN_CUDA_VERSION=13.2
-            torch_cuda_arch_list=10.3
-            max_jobs=4
-          provenance: false
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}:stage-b300-wheel-${PRODUCT_COMMIT}" \
+            --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Reclaim runner disk after wheel checkpoint
-        run: docker buildx prune --all --force
-
-      - name: Build pinned runtime dependencies
+      - name: Resolve pinned runtime dependencies
         id: runtime
-        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
-        with:
-          context: product
-          file: product/docker/Dockerfile
-          target: vllm-runtime-base
-          platforms: linux/amd64
-          push: true
-          tags: ${{ env.IMAGE_NAME }}:stage-b300-ppl-runtime-base-${{ env.PRODUCT_COMMIT }}
-          cache-from: |
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
-            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime-base
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-ppl-runtime-base,mode=max,image-manifest=true,oci-mediatypes=true
-          build-args: |
-            max_jobs=4
-          provenance: false
-
-      - name: Reclaim runner disk
-        run: docker buildx prune --all --force
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect \
+            "${IMAGE_NAME}:stage-b300-ppl-runtime-base-${PRODUCT_COMMIT}" \
+            --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Build and push PPL image
         id: build
