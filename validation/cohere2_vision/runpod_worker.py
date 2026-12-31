@@ -37,8 +37,8 @@ def preflight() -> dict:
     if tuple(map(int, torch.version.cuda.split(".")[:2])) < (13, 2):
         raise RuntimeError("container CUDA must be at least 13.2")
     arches = torch.cuda.get_arch_list()
-    if "sm_103" not in arches:
-        raise RuntimeError("PyTorch does not include sm_103")
+    if not {"sm_100", "sm_103"}.intersection(arches):
+        raise RuntimeError("PyTorch lacks B300-compatible CUDA code")
     if torch.ones(1, device="cuda").add_(1).item() != 2:
         raise RuntimeError("CUDA arithmetic failed")
     driver = subprocess.run(

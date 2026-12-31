@@ -153,7 +153,7 @@ jobs:
           assert record["architecture"] == "x86_64"
           assert record["python"].startswith("3.14.")
           assert record["cuda"].startswith("13.2")
-          assert "sm_103" in record["cuda_arches"]
+          assert {"sm_100", "sm_103"} & set(record["cuda_arches"])
           assert record["datasets"] == "5.2.0"
           assert record["accelerate"] == "1.13.0"
           print(json.dumps(record, sort_keys=True))
