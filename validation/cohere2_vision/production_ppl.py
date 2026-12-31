@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -25,14 +26,17 @@ IGNORE = {255033, 255034, 255035}
 def save(name, value):
     path = RESULTS / name
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2))
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False))
     temporary.replace(path)
 
 
 def load_state(name, samples):
     path = RESULTS / name
     state = json.loads(path.read_text()) if path.exists() else []
-    if any(row["index"] != index for index, row in enumerate(state)):
+    if any(
+        row["index"] != index or not math.isfinite(row["nll"])
+        for index, row in enumerate(state)
+    ):
         raise RuntimeError(f"invalid resume state: {name}")
     return state
 
@@ -142,12 +146,20 @@ def score_vllm(processor, samples, normalized, model=None):
         if logprobs is None or len(logprobs) != len(token_ids):
             raise RuntimeError(f"incomplete prompt logprobs at sample {index}")
         scores = []
-        for token_id, item in zip(token_ids[1:], logprobs[1:]):
+        for position, (token_id, item) in enumerate(
+            zip(token_ids[1:], logprobs[1:]), start=1
+        ):
             if token_id == processor.image_token_id or token_id in IGNORE:
                 continue
             if item is None or token_id not in item:
                 raise RuntimeError(f"missing prompt logprob at sample {index}")
-            scores.append(item[token_id].logprob)
+            logprob = item[token_id].logprob
+            if not math.isfinite(logprob):
+                raise RuntimeError(
+                    f"non-finite prompt logprob at sample {index}, "
+                    f"position {position}, token {token_id}: {logprob}"
+                )
+            scores.append(logprob)
         state.append(
             {
                 "index": index,
@@ -192,6 +204,7 @@ def score_hf(processor, config, samples):
         dtype=torch.float16,
         local_files_only=True,
         low_cpu_mem_usage=True,
+        use_kernels=False,
         device_map=(
             "auto"
             if int(os.environ.get("VLLM_TENSOR_PARALLEL_SIZE", "1")) > 1
