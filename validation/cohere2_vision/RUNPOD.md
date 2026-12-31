@@ -1,7 +1,8 @@
 # Cohere2 Vision validation on Runpod
 
-The PPL image workflow builds the `vllm-base` target from product commit
-`1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb`, then adds the pinned
+The PPL image workflow builds the `build` wheel and `vllm-runtime-base`
+targets from product commit
+`8429f9228452e1f81145ee1255bf47083503ef37`, then adds the pinned
 `datasets` and `accelerate` versions. The broader `test` image workflow runs
 independently. Download the PPL workflow's `image-provenance.json` artifact
 and use its `image` field, which is the immutable Linux AMD64 digest. Its
@@ -36,13 +37,13 @@ Run from this directory on a machine with authenticated `runpodctl`:
 ```sh
 export VLLM_PROVENANCE=/absolute/path/to/image-provenance.json
 export VLLM_IMAGE=ghcr.io/tryambak2019/vllm-cohere2-vision@sha256:<digest>
-export RUNPOD_DATA_CENTER_ID=EU-NL-1
+export RUNPOD_DATA_CENTER_ID=<data-center-id>
 export RUNPOD_NETWORK_VOLUME_ID=<volume-id>
 export RUNPOD_LOG_DIR=/absolute/persistent/path/to/runpod-logs
 export RUNPOD_MAX_SECONDS=28800
 export VLLM_RUNPOD_GPU_APPROVED=1
 export VLLM_PPL_REVIEWER_REQUESTED=1
-../../.venv/bin/python runpod_launcher.py ppl-smoke
+../../.venv/bin/python runpod_launcher.py ppl-full
 ```
 
 The approval flags represent a decision already given by the human; setting
@@ -51,12 +52,10 @@ them is not a substitute for approval. Modes are `inference`,
 reviewer-request flag. The launcher checks provenance, volume location, stock,
 and the one-GPU Secure Cloud/CUDA 13.2 request before creation. The worker
 checks one SM 10.3 B300, at least 250 GiB VRAM, Python 3.14, CUDA arithmetic,
-and `sm_103` in PyTorch's architecture list before running the shared scorer.
-`ppl-smoke` scores one image in both vLLM modes and Transformers. The existing
-PR test covers 60 images on the tiny checkpoint; a one-image production run
-answers the initial full-weight question but leaves production-image breadth
-unmeasured. If reviewers ask for more coverage, `ppl-full` resumes the same
-per-image score files and extends them to 60 images.
+and B300-compatible `sm_100` or `sm_103` code in PyTorch before running
+the shared scorer. `ppl-full` scores all 60 images in both vLLM modes and
+Transformers, saving each image's score for resumption. `ppl-smoke` is the
+one-image diagnostic mode.
 
 The launcher writes Runpod container/system logs to `RUNPOD_LOG_DIR`. The
 worker writes `preflight.json` and `attempt.json` under `/validation/attempts`;

@@ -19,7 +19,7 @@ concurrency:
 
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/vllm-cohere2-vision
-  PRODUCT_COMMIT: 1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb
+  PRODUCT_COMMIT: 8429f9228452e1f81145ee1255bf47083503ef37
   MODEL_REVISION: e1016a8105950a626e7dd91b0a3030f7ae522411
   DATASET_REVISION: 2c88d835d509b1372066db42ab7799255dbe9da2
 
@@ -58,14 +58,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Resolve pinned vLLM wheel
+      - name: Build pinned vLLM wheel
         id: wheel
-        run: |
-          set -euo pipefail
-          tag="${IMAGE_NAME}:stage-b300-wheel-${PRODUCT_COMMIT}"
-          digest="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: product
+          file: product/docker/Dockerfile
+          target: build
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:stage-b300-wheel-${{ env.PRODUCT_COMMIT }}
+          cache-from: |
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-base
+            type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-b300-wheel,mode=max,image-manifest=true,oci-mediatypes=true
+          build-args: |
+            VLLM_MAIN_CUDA_VERSION=13.2
+            torch_cuda_arch_list=10.3
+            max_jobs=4
+          provenance: false
+
+      - name: Reclaim runner disk after wheel checkpoint
+        run: docker buildx prune --all --force
 
       - name: Build pinned runtime dependencies
         id: runtime

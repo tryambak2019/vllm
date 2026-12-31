@@ -14,7 +14,7 @@ from pathlib import Path
 
 GPU_ID = "NVIDIA B300 SXM6 AC"
 MODES = {"inference", "inference-smoke", "ppl-smoke", "ppl-full"}
-PRODUCT = "1e46d0344ab2c5d07a9b3f6896dbbeb6b8f119bb"
+PRODUCT = "8429f9228452e1f81145ee1255bf47083503ef37"
 REVISION = "e1016a8105950a626e7dd91b0a3030f7ae522411"
 DATASET_REVISION = "2c88d835d509b1372066db42ab7799255dbe9da2"
 
