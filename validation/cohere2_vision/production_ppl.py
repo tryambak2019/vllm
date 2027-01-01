@@ -93,6 +93,78 @@ def set_prompt_logprobs_mode(worker, mode):
     return previous
 
 
+def capture_prompt_row(logits, token_ids):
+    from vllm.v1.worker.gpu.sample import logprob as scorer
+
+    result = scorer._cohere_original_compute_token_logprobs(logits, token_ids)
+    target = scorer._cohere_capture_token_id
+    if target is None or token_ids[0, 0].item() != target:
+        return result
+    scorer._cohere_capture_token_id = None
+    row = logits[0].float()
+    finite = torch.isfinite(row)
+    nan_count = torch.isnan(row).sum().item()
+    positive_inf = torch.isposinf(row).sum().item()
+    negative_inf = torch.isneginf(row).sum().item()
+    finite_count = row.numel() - nan_count - positive_inf - negative_inf
+
+    def number(value):
+        return value if math.isfinite(value) else str(value)
+
+    torch_score = row.log_softmax(dim=-1)[target].item()
+    vllm_score = result[0, 0].item()
+    diagnostic = {
+        "token_id": target,
+        "logits_dtype": str(logits.dtype),
+        "logits_shape": list(logits.shape),
+        "logits_stride": list(logits.stride()),
+        "finite_count": finite_count,
+        "nan_count": nan_count,
+        "positive_inf_count": positive_inf,
+        "negative_inf_count": negative_inf,
+        "finite_min": number(torch.where(finite, row, float("inf")).min().item()),
+        "finite_max": number(torch.where(finite, row, float("-inf")).max().item()),
+        "target_logit": number(row[target].item()),
+        "torch_fp32_logprob": number(torch_score),
+        "vllm_logprob": number(vllm_score),
+        "absolute_score_difference": (
+            abs(torch_score - vllm_score)
+            if math.isfinite(torch_score) and math.isfinite(vllm_score)
+            else None
+        ),
+        "classification": (
+            "nonfinite_logits"
+            if nan_count or positive_inf
+            else "nonfinite_kernel_score"
+            if math.isfinite(torch_score) and not math.isfinite(vllm_score)
+            else "finite_row_scores"
+            if math.isfinite(torch_score) and math.isfinite(vllm_score)
+            else "nonfinite_reference_score"
+        ),
+        "first_nonfinite_ids": torch.where(~finite)[0][:8].tolist(),
+    }
+    path = Path(scorer._cohere_capture_path)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(diagnostic, indent=2, allow_nan=False))
+    temporary.replace(path)
+    return result
+
+
+def set_prompt_row_capture(worker, path, token_id):
+    from vllm.v1.worker.gpu.sample import logprob as scorer
+
+    if path is None:
+        scorer.compute_token_logprobs = scorer._cohere_original_compute_token_logprobs
+        del scorer._cohere_original_compute_token_logprobs
+        del scorer._cohere_capture_path
+        del scorer._cohere_capture_token_id
+    else:
+        scorer._cohere_original_compute_token_logprobs = scorer.compute_token_logprobs
+        scorer._cohere_capture_path = path
+        scorer._cohere_capture_token_id = token_id
+        scorer.compute_token_logprobs = capture_prompt_row
+
+
 def infer_vllm(processor, normalized, model=None, load_seconds=None):
     name = f"inference-{normalized}.json"
     path = RESULTS / name
@@ -143,11 +215,21 @@ def score_vllm(processor, samples, normalized, model=None):
     for index, (prompt, image) in enumerate(samples):
         if index < len(state):
             continue
-        output = model.generate(
-            {"prompt": prompt, "multi_modal_data": {"image": image}},
-            params,
-            use_tqdm=False,
-        )[0]
+        capture = index == 0
+        if capture:
+            model.collective_rpc(
+                set_prompt_row_capture,
+                args=(str(RESULTS / f"logits-row-vllm-{normalized}.json"), 255000),
+            )
+        try:
+            output = model.generate(
+                {"prompt": prompt, "multi_modal_data": {"image": image}},
+                params,
+                use_tqdm=False,
+            )[0]
+        finally:
+            if capture:
+                model.collective_rpc(set_prompt_row_capture, args=(None, None))
         token_ids = output.prompt_token_ids
         logprobs = output.prompt_logprobs
         if logprobs is None or len(logprobs) != len(token_ids):
@@ -167,6 +249,9 @@ def score_vllm(processor, samples, normalized, model=None):
                         "token_ids": token_ids[:2],
                         "image_prompt_logprob": str(logprob),
                         "image_prompt_rank": getattr(item[token_id], "rank", None),
+                        "full_row_capture": (
+                            RESULTS / f"logits-row-vllm-{normalized}.json"
+                        ).exists(),
                     }
                     try:
                         prefix = model.generate(

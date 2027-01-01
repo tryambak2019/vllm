@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import production_ppl
 import production_runtime
+import torch
 
 
 class TestProductionHarness(unittest.TestCase):
@@ -66,7 +67,81 @@ class TestProductionHarness(unittest.TestCase):
             self.assertTrue(diagnostic["prefix_ids_match"])
             self.assertEqual(diagnostic["raw_logits"], {"2": 42.0, "4": "inf"})
             self.assertTrue(diagnostic["raw_ids_match"])
-            self.assertEqual(modes, ["raw_logits", "raw_logprobs"])
+            self.assertEqual(modes[1:], [None, "raw_logits", "raw_logprobs"])
+            self.assertTrue(modes[0].endswith("logits-row-vllm-True.json"))
+            self.assertFalse(diagnostic["full_row_capture"])
+
+    def test_full_row_capture_compares_same_logits_for_both_scorers(self):
+        from vllm.v1.worker.gpu.sample import logprob
+
+        def cpu_scorer(logits, token_ids):
+            return logits.float().log_softmax(dim=-1).gather(1, token_ids)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(logprob, "compute_token_logprobs", cpu_scorer),
+        ):
+            path = Path(directory) / "row.json"
+            production_ppl.set_prompt_row_capture(None, str(path), 1)
+            try:
+                logits = torch.tensor([[2.0, 0.0, -1.0]])
+                actual = logprob.compute_token_logprobs(logits, torch.tensor([[1]]))
+            finally:
+                production_ppl.set_prompt_row_capture(None, None, None)
+            evidence = json.loads(path.read_text())
+            self.assertEqual(evidence["finite_count"], 3)
+            self.assertEqual(evidence["classification"], "finite_row_scores")
+            self.assertEqual(evidence["absolute_score_difference"], 0.0)
+            self.assertEqual(evidence["vllm_logprob"], actual.item())
+            self.assertIs(logprob.compute_token_logprobs, cpu_scorer)
+
+    def test_full_row_capture_finds_nonfinite_logits_outside_target(self):
+        from vllm.v1.worker.gpu.sample import logprob
+
+        def cpu_scorer(logits, token_ids):
+            return logits.float().log_softmax(dim=-1).gather(1, token_ids)
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(logprob, "compute_token_logprobs", cpu_scorer),
+        ):
+            path = Path(directory) / "row.json"
+            production_ppl.set_prompt_row_capture(None, str(path), 1)
+            try:
+                logprob.compute_token_logprobs(
+                    torch.tensor([[2.0, 0.0, float("nan")]]),
+                    torch.tensor([[1]]),
+                )
+            finally:
+                production_ppl.set_prompt_row_capture(None, None, None)
+            evidence = json.loads(path.read_text())
+            self.assertEqual(evidence["target_logit"], 0.0)
+            self.assertEqual(evidence["nan_count"], 1)
+            self.assertEqual(evidence["first_nonfinite_ids"], [2])
+            self.assertEqual(evidence["classification"], "nonfinite_logits")
+
+    def test_full_row_capture_identifies_nonfinite_kernel_score(self):
+        from vllm.v1.worker.gpu.sample import logprob
+
+        def bad_scorer(logits, token_ids):
+            return torch.full(token_ids.shape, float("nan"))
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(logprob, "compute_token_logprobs", bad_scorer),
+        ):
+            path = Path(directory) / "row.json"
+            production_ppl.set_prompt_row_capture(None, str(path), 1)
+            try:
+                logprob.compute_token_logprobs(
+                    torch.tensor([[2.0, 0.0, -1.0]]), torch.tensor([[1]])
+                )
+            finally:
+                production_ppl.set_prompt_row_capture(None, None, None)
+            evidence = json.loads(path.read_text())
+            self.assertEqual(evidence["finite_count"], 3)
+            self.assertEqual(evidence["classification"], "nonfinite_kernel_score")
+            self.assertEqual(evidence["vllm_logprob"], "nan")
 
     def test_full_ppl_requires_every_sample(self):
         with (
