@@ -86,6 +86,13 @@ def make_vllm(normalized):
     )
 
 
+def set_prompt_logprobs_mode(worker, mode):
+    scorer = worker.model_runner.prompt_logprobs_worker
+    previous = scorer.logprobs_mode
+    scorer.logprobs_mode = mode
+    return previous
+
+
 def infer_vllm(processor, normalized, model=None, load_seconds=None):
     name = f"inference-{normalized}.json"
     path = RESULTS / name
@@ -155,6 +162,68 @@ def score_vllm(processor, samples, normalized, model=None):
                 raise RuntimeError(f"missing prompt logprob at sample {index}")
             logprob = item[token_id].logprob
             if not math.isfinite(logprob):
+                if position == 1:
+                    diagnostic = {
+                        "token_ids": token_ids[:2],
+                        "image_prompt_logprob": str(logprob),
+                        "image_prompt_rank": getattr(item[token_id], "rank", None),
+                    }
+                    try:
+                        prefix = model.generate(
+                            {"prompt_token_ids": token_ids[:2]},
+                            params,
+                            use_tqdm=False,
+                        )[0]
+                        prefix_item = prefix.prompt_logprobs[1]
+                        prefix_score = prefix_item[token_id].logprob
+                        diagnostic.update(
+                            prefix_ids_match=prefix.prompt_token_ids == token_ids[:2],
+                            prefix_logprob=(
+                                prefix_score
+                                if math.isfinite(prefix_score)
+                                else str(prefix_score)
+                            ),
+                            prefix_rank=getattr(prefix_item[token_id], "rank", None),
+                        )
+                    except Exception as exc:
+                        diagnostic["prefix_error_type"] = type(exc).__name__
+                    try:
+                        previous = model.collective_rpc(
+                            set_prompt_logprobs_mode, args=("raw_logits",)
+                        )
+                        try:
+                            raw = model.generate(
+                                {
+                                    "prompt": prompt,
+                                    "multi_modal_data": {"image": image},
+                                },
+                                SamplingParams(
+                                    temperature=0, max_tokens=1, prompt_logprobs=1
+                                ),
+                                use_tqdm=False,
+                            )[0]
+                            diagnostic["raw_ids_match"] = (
+                                raw.prompt_token_ids == token_ids
+                            )
+                            diagnostic["raw_logits"] = {
+                                str(key): value.logprob
+                                if math.isfinite(value.logprob)
+                                else str(value.logprob)
+                                for key, value in raw.prompt_logprobs[1].items()
+                            }
+                        finally:
+                            model.collective_rpc(
+                                set_prompt_logprobs_mode, args=(previous[0],)
+                            )
+                    except Exception as exc:
+                        diagnostic["raw_error_type"] = type(exc).__name__
+                    try:
+                        save(f"diagnostic-vllm-{normalized}.json", diagnostic)
+                    except Exception as exc:
+                        print(
+                            f"prefix diagnostic save failed: {type(exc).__name__}",
+                            file=sys.stderr,
+                        )
                 raise RuntimeError(
                     f"non-finite prompt logprob at sample {index}, "
                     f"position {position}, token {token_id}: {logprob}"

@@ -157,6 +157,14 @@ jobs:
           from vllm.model_executor.models.cohere2_vision import Cohere2VisionForConditionalGeneration
           print(Cohere2VisionForConditionalGeneration.__name__)
           ' > cpu-imports.txt
+          docker run --rm \
+            --mount "type=bind,src=${PWD}/validation/cohere2_vision,dst=/validation,readonly" \
+            --workdir /vllm-workspace --entrypoint python3 "$image" \
+            -m unittest discover -s /validation -p test_production_harness.py -v
+          docker run --rm \
+            --mount "type=bind,src=${PWD}/validation/cohere2_vision,dst=/validation,readonly" \
+            --workdir /vllm-workspace --entrypoint python3 "$image" \
+            -m unittest discover -s /validation -p test_runpod_worker.py -v
 
       - name: Record immutable provenance
         env:

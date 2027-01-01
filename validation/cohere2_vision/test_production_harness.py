@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import sys
 import tempfile
 import unittest
@@ -29,7 +30,26 @@ class TestProductionHarness(unittest.TestCase):
             prompt_token_ids=[1, 2],
             prompt_logprobs=[None, {2: SimpleNamespace(logprob=float("nan"))}],
         )
-        model = SimpleNamespace(generate=lambda *args, **kwargs: [output])
+        prefix = SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            prompt_logprobs=[None, {2: SimpleNamespace(logprob=-1.5)}],
+        )
+        raw = SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            prompt_logprobs=[
+                None,
+                {
+                    2: SimpleNamespace(logprob=42.0),
+                    4: SimpleNamespace(logprob=float("inf")),
+                },
+            ],
+        )
+        outputs = iter([output, prefix, raw])
+        modes = []
+        model = SimpleNamespace(
+            generate=lambda *args, **kwargs: [next(outputs)],
+            collective_rpc=lambda func, args: modes.append(args[0]) or ["raw_logprobs"],
+        )
         processor = SimpleNamespace(image_token_id=3)
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -38,6 +58,15 @@ class TestProductionHarness(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "position 1, token 2"):
                 production_ppl.score_vllm(processor, [("prompt", None)], True, model)
             self.assertFalse((Path(directory) / "vllm-True.json").exists())
+            diagnostic = json.loads(
+                (Path(directory) / "diagnostic-vllm-True.json").read_text()
+            )
+            self.assertEqual(diagnostic["token_ids"], [1, 2])
+            self.assertEqual(diagnostic["prefix_logprob"], -1.5)
+            self.assertTrue(diagnostic["prefix_ids_match"])
+            self.assertEqual(diagnostic["raw_logits"], {"2": 42.0, "4": "inf"})
+            self.assertTrue(diagnostic["raw_ids_match"])
+            self.assertEqual(modes, ["raw_logits", "raw_logprobs"])
 
     def test_full_ppl_requires_every_sample(self):
         with (
@@ -50,6 +79,17 @@ class TestProductionHarness(unittest.TestCase):
             production_ppl.save("transformers.json", rows[:1])
             with self.assertRaisesRegex(RuntimeError, "incomplete PPL scores"):
                 production_ppl.checked_scores([None] * 2, "ppl-full")
+
+    def test_nonfinite_score_has_specific_failure_classification(self):
+        self.assertEqual(
+            production_runtime._classify(
+                {
+                    "timed_out": False,
+                    "log_tail": ["RuntimeError: non-finite prompt logprob: nan"],
+                }
+            ),
+            "nonfinite_prompt_logprob",
+        )
 
     def test_full_ppl_rejects_missing_tokens(self):
         with (

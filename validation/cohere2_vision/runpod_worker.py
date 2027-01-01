@@ -41,6 +41,14 @@ def preflight() -> dict:
         raise RuntimeError("PyTorch lacks B300-compatible CUDA code")
     if torch.ones(1, device="cuda").add_(1).item() != 2:
         raise RuntimeError("CUDA arithmetic failed")
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+    logits = torch.linspace(-8, 8, 256000, device="cuda", dtype=torch.float16)[None, :]
+    token_ids = torch.tensor([[255000]], device="cuda")
+    observed = compute_token_logprobs(logits, token_ids)
+    expected = torch.log_softmax(logits.float(), dim=-1).gather(1, token_ids)
+    if not torch.allclose(observed, expected, atol=1e-3, rtol=1e-3):
+        raise RuntimeError("prompt logprob kernel mismatch on B300")
     driver = subprocess.run(
         [
             "nvidia-smi",

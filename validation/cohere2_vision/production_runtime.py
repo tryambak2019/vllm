@@ -100,6 +100,8 @@ def _classify(phase: dict) -> str:
     tail = "\n".join(phase["log_tail"]).lower()
     if phase["timed_out"]:
         return "timeout"
+    if "non-finite prompt logprob" in tail:
+        return "nonfinite_prompt_logprob"
     if "out of memory" in tail:
         return "gpu_out_of_memory"
     if "no space left" in tail:
